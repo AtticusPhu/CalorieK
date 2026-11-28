@@ -14,20 +14,22 @@ from app.color_modes import candle_palette, treemap_palette
 from app.db.database import Database
 from app.db.writer_guard import WriterLease
 from app.energy_units import DEFAULT_KJ_PER_KG, EnergyUnit, format_energy, kcal_to_kj, normalize_energy_unit
-from app.nutrition import DailyNutrition, NutritionContribution, aggregate_contributions, food_contribution, intake_contribution, legacy_food_available
+from app.nutrition import (
+    DailyNutrition, NutritionContribution, aggregate_contributions, food_contribution, legacy_food_available,
+)
 from app.paths import database_path, ensure_data_dir, save_data_dir_preference
 from app.services.backup_service import BackupService
 from app.services.daily_metrics_service import DailyMetricsService
 from app.services.exercise_service import ExerciseService
 from app.services.fact_dates import LAST_CALCULABLE_DAY, validate_fact_change
 from app.services.food_service import FoodService
+from app.services.historical_query_service import HistoricalQueryService
 from app.services.nutrition_service import NutritionService
 from app.services.profile_service import ProfileService
 from app.services.recipe_service import RecipeService
 from app.services.treemap_service import TreemapDataService
-from app.timestamps import parse_datetime, parse_local_datetime
+from app.timestamps import parse_local_datetime
 from app.ui.context import (
-    CandleDTO,
     DashboardDTO,
     DailyRecordDTO,
     DailyRecordKind,
@@ -95,6 +97,7 @@ class ApplicationContext:
         self.nutrition = NutritionService(self.database)
         self.exercises = ExerciseService(self.database)
         self.daily = DailyMetricsService(self.database)
+        self.history = HistoricalQueryService(self.database, self.daily)
         self._pending_recalculation_through: date | None = None
         self.treemap = TreemapDataService(self.database)
         self.backups = BackupService(self.database.path)
@@ -393,7 +396,8 @@ class ApplicationContext:
             ), replace_event_id=record_id)
             changed = self.foods.get_intake_event(record_id) != old
         if changed:
-            self._rebuild_record_edit(through, self._intake_record(self.foods.get_intake_event(record_id)))
+            saved = self.foods.get_intake_event(record_id)
+            self._rebuild_record_edit(through, self.history.intake_record(saved))
         return changed
 
     def update_exercise(self, record_id: int, edit: ExerciseEditDraft) -> bool:
@@ -407,45 +411,12 @@ class ApplicationContext:
             duration_min=edit.duration_min, active_kj=edit.active_kj, note=note, update_note=True,
         )
         if changed:
-            self._rebuild_record_edit(through, self._exercise_record(self.exercises.get_exercise_event(record_id)))
+            saved = self.exercises.get_exercise_event(record_id)
+            self._rebuild_record_edit(through, self.history.exercise_record(saved))
         return changed
 
-    @staticmethod
-    def _intake_record(row: dict) -> DailyRecordDTO:
-        return DailyRecordDTO(
-            "intake", int(row["id"]), parse_datetime(row["occurred_at"]),
-            row["name_snapshot"], note=row["note"] or "", amount=float(row["amount"]),
-            unit=row["unit"], meal_type=row["meal_type"], energy_kj=float(row["kj_snapshot"]),
-            intake_source_type=row["source_type"], intake_source_id=row["source_id"],
-            intake_nutrition=intake_contribution(row), active=bool(row["active"]),
-        )
-
-    @staticmethod
-    def _exercise_record(row: dict) -> DailyRecordDTO:
-        return DailyRecordDTO(
-            "exercise", int(row["id"]), parse_datetime(row["occurred_at"]),
-            row["name_snapshot"], note=row["note"] or "", duration_min=float(row["duration_min"]),
-            energy_kj=float(row["active_kj"]), exercise_type_id=row["exercise_type_id"], active=bool(row["active"]),
-        )
-
     def get_daily_records(self, day: date, *, include_inactive: bool = False) -> Sequence[DailyRecordDTO]:
-        from app.services.weight_service import WeightService
-
-        records = []
-        for row in self.foods.list_intake_events(local_date=day, include_inactive=include_inactive):
-            records.append(self._intake_record(row))
-        for row in self.exercises.list_exercise_events(local_date=day, include_inactive=include_inactive):
-            records.append(self._exercise_record(row))
-        for row in WeightService(self.database).list_measurements(local_date=day, include_inactive=include_inactive):
-            records.append(DailyRecordDTO(
-                "weight", int(row["id"]), parse_datetime(row["occurred_at"]),
-                "体重", note=row["note"] or "", amount=float(row["weight_kg"]), unit="kg",
-                weight_anchor=row["anchor"], active=bool(row["active"]),
-            ))
-        # Match existing local-calendar calculations; retain original offsets in DTOs.
-        return tuple(sorted(records, key=lambda item: (
-            parse_local_datetime(item.occurred_at), item.kind, item.record_id,
-        )))
+        return self.history.list_records(start_day=day, end_day=day, include_inactive=include_inactive)
 
     def set_daily_record_active(self, kind: DailyRecordKind, record_id: int, *, active: bool) -> bool:
         if kind == "intake":
@@ -991,24 +962,7 @@ class ApplicationContext:
         target = on_date or date.today()
         self._ensure_calculated(target)
         start = target - timedelta(days=89)
-        metrics = self.daily.list_metrics(start_day=start, end_day=target)
-        candles = tuple(
-            CandleDTO(
-                local_date=date.fromisoformat(row["date"]),
-                open_kg=float(row["open_kg"]),
-                high_kg=float(row["high_kg"]),
-                low_kg=float(row["low_kg"]),
-                close_kg=float(row["close_kg"]),
-                intake_kj=float(row["intake_kj"]),
-                burn_kj=float(row["total_burn_kj"]),
-                balance_kj=float(row["balance_kj"]),
-                actual_weight_count=int(row["actual_weight_count"]),
-                open_source=str(row["open_source"]),
-                close_source=str(row["close_source"]),
-            )
-            for row in metrics
-        )
-        current_row = metrics[-1] if metrics and metrics[-1]["date"] == target.isoformat() else None
+        candles, current_row = self.history.read_candle_window(start_day=start, end_day=target)
         actual = self.daily._latest_actual_row(on_or_before=target)
         actual_weight = float(actual["weight_kg"]) if actual is not None else None
         actual_at = (
