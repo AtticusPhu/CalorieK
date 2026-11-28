@@ -33,6 +33,9 @@ from app.ui.context import (
     DashboardDTO,
     DailyRecordDTO,
     DailyRecordKind,
+    HistoryFilter,
+    HistoryPage,
+    RecordKey,
     IntakeEditDraft,
     RecordRecalculationError,
     ExerciseEditDraft,
@@ -417,6 +420,12 @@ class ApplicationContext:
 
     def get_daily_records(self, day: date, *, include_inactive: bool = False) -> Sequence[DailyRecordDTO]:
         return self.history.list_records(start_day=day, end_day=day, include_inactive=include_inactive)
+
+    def get_history_page(
+        self, filters: HistoryFilter, *, page_index: int = 0, page_size: int = 50,
+        focus: RecordKey | None = None,
+    ) -> HistoryPage:
+        return self.history.record_page(filters, page_index=page_index, page_size=page_size, focus=focus)
 
     def set_daily_record_active(self, kind: DailyRecordKind, record_id: int, *, active: bool) -> bool:
         if kind == "intake":

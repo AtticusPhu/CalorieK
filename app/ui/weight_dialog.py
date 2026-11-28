@@ -156,12 +156,15 @@ class WeightDialog(QDialog):
                     note=(self.note_edit.toPlainText()
                           if self.note_edit.toPlainText() != self._original_ui_note else None),
                 ))
+                if self.changed:
+                    self.recalculation_pending = False
         except PostCommitRecalculationError as exc:
             self.changed = True
             self.recalculation_pending = True
             QMessageBox.warning(self, "体重已保存，图表待刷新", str(exc))
         except Exception as exc:
             if isinstance(exc, WeightRecalculationError):
+                self.recalculation_pending = True
                 # This patch really committed. Further edits (including undoing
                 # a field) must compare against that new fact, not the old form.
                 self._remember_edit_values()

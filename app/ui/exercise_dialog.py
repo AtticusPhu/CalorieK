@@ -224,12 +224,14 @@ class ExerciseDialog(QDialog):
                     active_kj=self.energy_spin.energy_kj(), note=self.note_edit.toPlainText(),
                     replacement_type_id=self._selected.exercise_type_id if self.replace_type.isChecked() else None,
                 ))
+                if self.changed:
+                    self.recalculation_pending = False
             except Exception as exc:
                 if isinstance(exc, RecordRecalculationError):
+                    self.recalculation_pending = True
                     self._record = exc.record
                     self.replace_type.setChecked(False)
                     self._restore_record()
-                if isinstance(exc, RecordRecalculationError):
                     QMessageBox.critical(self, "记录已保存，图表待刷新", str(exc))
                 else:
                     QMessageBox.critical(self, "运动未保存", f"无法修改这次运动。\n\n{exc}")

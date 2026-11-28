@@ -28,6 +28,7 @@ from .context import UIContext
 from .dashboard import DashboardPage
 from .food_library import FoodLibraryPage
 from .exercise_library import ExerciseLibraryPage
+from .history_center import HistoryCenterPage
 from .profile_dialog import ProfileDialog
 from .recipe_editor import RecipeLibraryPage
 from .settings import SettingsPage
@@ -86,6 +87,7 @@ class MainWindow(QMainWindow):
         self.setAccessibleName("CalorieK 主窗口")
 
         self.dashboard_page = DashboardPage(context)
+        self.history_page = HistoryCenterPage(context)
         self.food_library_page = FoodLibraryPage(context)
         self.recipe_library_page = RecipeLibraryPage(context)
         self.exercise_library_page = ExerciseLibraryPage(context)
@@ -95,6 +97,7 @@ class MainWindow(QMainWindow):
         self.pages.setAccessibleName("主内容区域")
         for key, page in (
             ("dashboard", self.dashboard_page),
+            ("history", self.history_page),
             ("foods", self.food_library_page),
             ("recipes", self.recipe_library_page),
             ("exercises", self.exercise_library_page),
@@ -115,6 +118,7 @@ class MainWindow(QMainWindow):
         self.dashboard_page.data_changed.connect(
             lambda: self.statusBar().showMessage("记录已保存。", 5000)
         )
+        self.history_page.data_changed.connect(self.dashboard_page.refresh_after_record_change)
         self.food_library_page.data_changed.connect(self._food_library_changed)
         self.recipe_library_page.data_changed.connect(self._recipe_library_changed)
         self.exercise_library_page.data_changed.connect(self._exercise_library_changed)
@@ -142,6 +146,7 @@ class MainWindow(QMainWindow):
         nav_group.setExclusive(True)
         for key, label in (
             ("dashboard", "今天"),
+            ("history", "历史记录"),
             ("foods", "食品库"),
             ("recipes", "我的食谱"),
             ("exercises", "运动项目"),
@@ -166,7 +171,7 @@ class MainWindow(QMainWindow):
         layout.addWidget(brand)
         layout.addWidget(tagline)
         layout.addSpacing(18)
-        for key in ("dashboard", "foods", "recipes", "exercises", "settings"):
+        for key in ("dashboard", "history", "foods", "recipes", "exercises", "settings"):
             layout.addWidget(self._nav_buttons[key])
         layout.addStretch(1)
         layout.addWidget(privacy)
@@ -179,6 +184,7 @@ class MainWindow(QMainWindow):
             ("Ctrl+3", lambda: self.navigate("recipes")),
             ("Ctrl+4", lambda: self.navigate("exercises")),
             ("Ctrl+5", lambda: self.navigate("settings")),
+            ("Ctrl+6", lambda: self.navigate("history")),
             ("Ctrl+R", self.refresh_current_page),
         )
         self._shortcuts: list[QShortcut] = []
@@ -210,6 +216,7 @@ class MainWindow(QMainWindow):
     def refresh_all(self) -> None:
         """Reload all derived and library views after a restore or mutation."""
 
+        self.history_page.reset_source()
         for page in (
             self.dashboard_page,
             self.food_library_page,
@@ -233,6 +240,7 @@ class MainWindow(QMainWindow):
 
     def _settings_changed(self, model_changed: bool) -> None:
         if model_changed:
+            self.history_page.reset_source()
             self.dashboard_page.refresh()
         else:
             self.dashboard_page.refresh_display_unit()

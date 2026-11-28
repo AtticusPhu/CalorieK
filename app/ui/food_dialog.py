@@ -481,13 +481,15 @@ class FoodDialog(QDialog):
                 meal_category=str(self.meal_combo.currentData()), note=self.note_edit.toPlainText(),
                 replacement=replacement, snapshot=snapshot, custom=custom,
             ))
+            if self.changed:
+                self.recalculation_pending = False
         except Exception as exc:
             if isinstance(exc, RecordRecalculationError):
+                self.recalculation_pending = True
                 self._record = exc.record
                 self.replace_source.setChecked(False)
                 self.manual_snapshot.setChecked(False)
                 self._restore_snapshot_fields(initial=True)
-            if isinstance(exc, RecordRecalculationError):
                 QMessageBox.critical(self, "记录已保存，图表待刷新", str(exc))
             else:
                 QMessageBox.critical(self, "饮食未保存", f"无法修改这次饮食记录。\n\n{exc}")

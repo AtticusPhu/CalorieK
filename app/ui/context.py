@@ -151,6 +151,29 @@ class DailyRecordDTO:
     intake_source_id: int | None = None
     intake_nutrition: NutritionContribution = field(default_factory=NutritionContribution)
     active: bool = True
+    stored_timestamp: str | None = field(default=None, compare=False)
+
+
+HistoryType = Literal["all", "food", "recipe", "custom", "exercise", "weight"]
+HistoryStatus = Literal["all", "active", "deleted"]
+RecordKey = tuple[DailyRecordKind, int]
+
+
+@dataclass(frozen=True, slots=True)
+class HistoryFilter:
+    start_day: date
+    end_day: date
+    record_type: HistoryType = "all"
+    status: HistoryStatus = "all"
+    keyword: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class HistoryPage:
+    records: tuple[DailyRecordDTO, ...]
+    total: int
+    page_index: int
+    page_size: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -389,6 +412,11 @@ class UIContext(Protocol):
 
     def get_daily_records(self, day: date, *, include_inactive: bool = False) -> Sequence[DailyRecordDTO]: ...
 
+    def get_history_page(
+        self, filters: HistoryFilter, *, page_index: int = 0, page_size: int = 50,
+        focus: RecordKey | None = None,
+    ) -> HistoryPage: ...
+
     def set_daily_record_active(self, kind: DailyRecordKind, record_id: int, *, active: bool) -> bool:
         """Return whether the stored state changed. A post-commit error is safe to retry via refresh."""
         ...
@@ -480,6 +508,11 @@ __all__ = [
     "DashboardDTO",
     "DailyRecordDTO",
     "DailyRecordKind",
+    "HistoryFilter",
+    "HistoryPage",
+    "HistoryStatus",
+    "HistoryType",
+    "RecordKey",
     "IntakeEditDraft",
     "IntakeSnapshotEdit",
     "CustomIntakeEdit",

@@ -1,11 +1,12 @@
 """Chronological active and deleted records for one day."""
 
+from collections.abc import Callable
 from datetime import date
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QAbstractItemView, QDialog, QDialogButtonBox, QLabel, QMessageBox,
-    QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout,
+    QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
 from app.energy_units import format_energy
@@ -15,6 +16,45 @@ from .exercise_dialog import ExerciseDialog
 from .food_dialog import FoodDialog
 from .nutrition import NUTRIENT_CAPTIONS
 from .weight_dialog import WeightDialog
+
+
+def record_editor(
+    context: UIContext, parent: QWidget, record: DailyRecordDTO,
+) -> FoodDialog | ExerciseDialog | WeightDialog:
+    editor = {"intake": FoodDialog, "exercise": ExerciseDialog, "weight": WeightDialog}[record.kind]
+    return editor(context, parent, record=record)
+
+
+def change_active_from_view(
+    parent: QWidget, context: UIContext, record: DailyRecordDTO, *,
+    refresh: Callable[[], None], committed: Callable[[bool], None],
+) -> None:
+    active = not record.active
+    action = "恢复" if active else "删除"
+    detail = "恢复后将按原日期重新计入统计。" if active else "删除后可回到这一天恢复，统计将随之更新。"
+    if record.kind == "weight" and not active:
+        detail += "若这是最后一条有效称重，体重图表将暂时清空。"
+    answer = QMessageBox.question(
+        parent, f"{action}记录",
+        f"确定{action} {record.occurred_at:%Y-%m-%d %H:%M:%S} 的“{record.name}”吗？\n{detail}",
+        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        QMessageBox.StandardButton.No,
+    )
+    if answer != QMessageBox.StandardButton.Yes:
+        return
+    try:
+        changed = context.set_daily_record_active(record.kind, record.record_id, active=active)
+    except PostCommitRecalculationError as exc:
+        committed(True)
+        QMessageBox.warning(parent, f"记录已{action}，图表待刷新", str(exc))
+        return
+    except Exception as exc:
+        QMessageBox.critical(parent, f"记录未{action}", str(exc))
+        return
+    if changed:
+        committed(False)
+    else:
+        refresh()  # Stale row: reload facts, do not announce another change.
 
 
 class DailyTimelineDialog(QDialog):
@@ -98,39 +138,13 @@ class DailyTimelineDialog(QDialog):
         self.data_changed.emit(recalculation_pending)
 
     def change_record_active(self, record: DailyRecordDTO) -> None:
-        active = not record.active
-        action = "恢复" if active else "删除"
-        detail = "恢复后将按原日期重新计入统计。" if active else "删除后可回到这一天恢复，统计将随之更新。"
-        if record.kind == "weight" and not active:
-            detail += "若这是最后一条有效称重，体重图表将暂时清空。"
-        answer = QMessageBox.question(
-            self, f"{action}记录",
-            f"确定{action} {record.occurred_at:%Y-%m-%d %H:%M:%S} 的“{record.name}”吗？\n{detail}",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
+        change_active_from_view(
+            self, self._context, record, refresh=self.refresh,
+            committed=lambda pending: self._refresh_after_change(recalculation_pending=pending),
         )
-        if answer != QMessageBox.StandardButton.Yes:
-            return
-        try:
-            changed = self._context.set_daily_record_active(record.kind, record.record_id, active=active)
-        except PostCommitRecalculationError as exc:
-            self._refresh_after_change(recalculation_pending=True)
-            QMessageBox.warning(self, f"记录已{action}，图表待刷新", str(exc))
-            return
-        except Exception as exc:
-            QMessageBox.critical(self, f"记录未{action}", str(exc))
-            return
-        if changed:
-            self._refresh_after_change()
-        else:
-            # A repeated request may have come from a stale row.
-            self.refresh()
 
     def edit_record(self, record: DailyRecordDTO) -> None:
-        dialog_type = {
-            "intake": FoodDialog, "exercise": ExerciseDialog, "weight": WeightDialog,
-        }[record.kind]
-        dialog = dialog_type(self._context, self, record=record)
+        dialog = record_editor(self._context, self, record)
         if dialog.exec() == QDialog.DialogCode.Accepted:
             if not dialog.changed:
                 return
