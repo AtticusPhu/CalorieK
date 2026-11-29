@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
@@ -22,7 +22,8 @@ from app.charts.candlestick import CandlePoint, CandlestickChart
 from app.charts.treemap import TreemapItem, TreemapWidget
 from app.energy_units import EnergyUnit, energy_unit_label, format_energy, normalize_energy_unit
 
-from .context import DashboardDTO, UIContext
+from .candle_range import CandleRangeBar
+from .context import CandleDTO, DashboardDTO, UIContext
 from .exercise_dialog import ExerciseDialog
 from .food_dialog import FoodDialog
 from .nutrition import DailyNutritionCard
@@ -113,11 +114,13 @@ class DashboardPage(QWidget):
 
         candle_title = QLabel("体重日 K 线")
         candle_title.setObjectName("sectionTitle")
-        self.candle_helper = QLabel("纵轴固定为 kg；横杠表示当天没有实际称重，悬停可查看 OHLC 与热量（kJ）。")
+        self.candle_helper = QLabel()
         self.candle_helper.setObjectName("muted")
         self.candle_helper.setWordWrap(True)
         self.candlestick_chart = CandlestickChart()
         self.candlestick_chart.date_selected.connect(self.open_daily_timeline)
+        self.candle_range = CandleRangeBar()
+        self.candle_range.requested.connect(self._refresh_chart)
 
         candle_card = QFrame()
         candle_card.setObjectName("card")
@@ -125,6 +128,7 @@ class DashboardPage(QWidget):
         candle_layout.setContentsMargins(16, 16, 16, 16)
         candle_layout.setSpacing(8)
         candle_layout.addWidget(candle_title)
+        candle_layout.addWidget(self.candle_range)
         candle_layout.addWidget(self.candle_helper)
         candle_layout.addWidget(self.candlestick_chart, 1)
 
@@ -201,16 +205,20 @@ class DashboardPage(QWidget):
         dialog.exec()
 
     def refresh(self) -> None:
-        """Fetch a complete immutable snapshot and render it atomically."""
+        """Refresh today's summary; only the default chart can reuse its 90-day snapshot."""
 
         self.as_of_label.setText("正在刷新…")
+        default_chart = self.candle_range.uses_dashboard_snapshot
         try:
-            dashboard = self._context.get_dashboard()
+            dashboard = (self._context.get_dashboard() if default_chart
+                         else self._context.get_dashboard(include_default_chart=False))
             settings = self._context.get_settings()
             display_unit = self._context.get_energy_display_unit()
         except Exception as exc:
             self.as_of_label.setText("数据读取失败，可点击刷新重试")
             self.setAccessibleDescription(f"首页数据读取失败：{exc}")
+            self.candle_range.follow_on_refresh(date.today())
+            self._refresh_chart()
             if self.isVisible():
                 QMessageBox.warning(self, "首页未刷新", f"无法读取首页数据。\n\n{exc}")
             return
@@ -218,6 +226,8 @@ class DashboardPage(QWidget):
         self._apply_display_unit(display_unit)
         self._render(dashboard)
         self.nutrition_card.refresh(dashboard.nutrition)
+        self.candle_range.follow_on_refresh(dashboard.as_of.date())
+        self._refresh_chart(snapshot=dashboard.candles if default_chart else None)
         self.candlestick_chart.set_color_mode(settings.candle_color_mode)
         self.treemap.set_color_mode(settings.treemap_color_mode)
         self._loaded = True
@@ -236,8 +246,7 @@ class DashboardPage(QWidget):
         self._display_unit = normalize_energy_unit(unit)
         label = energy_unit_label(self._display_unit)
         self.candle_helper.setText(
-            "纵轴固定为 kg；横杠表示当天没有实际称重，"
-            f"悬停可查看 OHLC 与热量（{label}）。"
+            f"体重单位 kg；开盘与收盘区分实测和模型估算，无称重日可沿用前收盘。热量单位 {label}。"
         )
         self.treemap_title.setText(f"今日 {label} 构成")
         self.treemap_helper.setText(
@@ -286,24 +295,6 @@ class DashboardPage(QWidget):
             balance_description,
         )
 
-        candles = tuple(
-            CandlePoint(
-                local_date=item.local_date,
-                open_kg=item.open_kg,
-                high_kg=item.high_kg,
-                low_kg=item.low_kg,
-                close_kg=item.close_kg,
-                intake_kj=item.intake_kj,
-                burn_kj=item.burn_kj,
-                balance_kj=item.balance_kj,
-                actual_weight_count=item.actual_weight_count,
-                open_source=item.open_source,
-                close_source=item.close_source,
-            )
-            for item in dashboard.candles
-        )
-        self.candlestick_chart.set_data(candles)
-
         items = tuple(
             TreemapItem(
                 key=item.key,
@@ -326,6 +317,35 @@ class DashboardPage(QWidget):
             f"余额 {format_energy(dashboard.balance_kj, self._display_unit, signed=True)}"
         )
 
+    def _refresh_chart(self, focus: date | None = None, *, snapshot: tuple[CandleDTO, ...] | None = None) -> None:
+        window = self.candle_range.window
+        today = date.today()
+        last_day = min(window.end_day, today)
+        try:
+            rows = snapshot if snapshot is not None else self._context.get_chart_candles(window)
+            points = tuple(CandlePoint(
+                local_date=row.local_date, open_kg=row.open_kg, high_kg=row.high_kg,
+                low_kg=row.low_kg, close_kg=row.close_kg, intake_kj=row.intake_kj,
+                burn_kj=row.burn_kj, balance_kj=row.balance_kj,
+                actual_weight_count=row.actual_weight_count, open_source=row.open_source, close_source=row.close_source,
+            ) for row in rows)
+            bounds = (window.start_day, last_day) if window.start_day <= last_day else None
+            self.candlestick_chart.set_data(points, bounds=bounds)
+        except Exception as exc:
+            self.candlestick_chart.set_data(())
+            self.candle_range.describe(f"日线读取失败：{exc}。可重新选择范围重试。")
+            return
+        message = f"有效日线 {len(points)} / {window.days} 天"
+        history_days = max(0, (last_day - window.start_day).days + 1)
+        if len(points) < history_days:
+            message += "；缺失、过期或不完整的日线留空"
+        if window.end_day > today:
+            message += "；未来日期不显示日线"
+        if focus is not None:
+            located = self.candlestick_chart.focus_date(focus)
+            message += f"；{focus.isoformat()} " + ("已定位" if located else "无有效日线")
+        self.candle_range.describe(message)
+
     @staticmethod
     def _format_measurement_time(measured_at: datetime | None, as_of: datetime) -> str:
         if measured_at is None:
@@ -338,6 +358,7 @@ class DashboardPage(QWidget):
         if recalculation_pending:
             self.as_of_label.setText("记录已保存，点击“刷新”重算图表")
             self.nutrition_card.refresh()
+            self._refresh_chart()  # Drop invalidated candles; do not retry the failed write or rebuild.
         else:
             self.refresh()
         self.data_changed.emit()

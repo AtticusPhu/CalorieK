@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from contextlib import closing
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime, time
 from math import isfinite
 import os
 from pathlib import Path
@@ -30,6 +30,8 @@ from app.services.recipe_service import RecipeService
 from app.services.treemap_service import TreemapDataService
 from app.timestamps import parse_local_datetime
 from app.ui.context import (
+    CandleDTO,
+    CandleRange,
     DashboardDTO,
     DailyRecordDTO,
     DailyRecordKind,
@@ -967,38 +969,48 @@ class ApplicationContext:
         """Read snapshots only; selecting a nutrition date never recalculates energy."""
         return self.nutrition.daily_totals(day)
 
-    def get_dashboard(self, on_date: date | None = None) -> DashboardDTO:
-        target = on_date or date.today()
+    def get_chart_candles(self, window: CandleRange) -> tuple[CandleDTO, ...]:
+        """Navigation reads eligible cache rows only. Legacy future facts belong in history."""
+        candles, _ = self.history.read_candle_window(
+            start_day=window.start_day, end_day=min(window.end_day, date.today()),
+        )
+        return candles
+
+    def get_dashboard(self, on_date: date | None = None, *, include_default_chart: bool = True) -> DashboardDTO:
+        # Keep the default window, today's projection and the snapshot label on one local date.
+        as_of = datetime.now()
+        target = on_date or as_of.date()
         self._ensure_calculated(target)
-        start = target - timedelta(days=89)
+        start = CandleRange.ending_on(target).start_day if include_default_chart else target
         candles, current_row = self.history.read_candle_window(start_day=start, end_day=target)
         actual = self.daily._latest_actual_row(on_or_before=target)
         actual_weight = float(actual["weight_kg"]) if actual is not None else None
         actual_at = (
             parse_local_datetime(actual["occurred_at"]) if actual is not None else None
         )
-        if target == date.today():
-            projection = self.daily.calculate_today_projection()
+        if target == as_of.date():
+            projection = self.daily.calculate_today_projection(as_of)
         else:
             projection = None
         baseline = float(current_row["baseline_kj"]) if current_row else 0.0
+        cached_prediction = current_row["predicted_close_kg"] if current_row else None
         treemap_items = self.treemap.build_day(target, baseline_kj=baseline)
         return DashboardDTO(
-            as_of=datetime.now(),
+            as_of=as_of,
             nutrition=self.get_daily_nutrition(target),
             latest_actual_weight_kg=actual_weight,
             latest_actual_at=actual_at,
             predicted_weight_kg=(
                 projection.predicted_close_kg
                 if projection is not None
-                else (float(current_row["predicted_close_kg"]) if current_row else None)
+                else (float(cached_prediction) if cached_prediction is not None else None)
             ),
             predicted_change_kg=(
                 projection.predicted_change_from_actual_kg
                 if projection is not None
                 else (
-                    float(current_row["predicted_close_kg"]) - actual_weight
-                    if current_row and actual_weight is not None
+                    float(cached_prediction) - actual_weight
+                    if cached_prediction is not None and actual_weight is not None
                     else None
                 )
             ),
@@ -1027,7 +1039,7 @@ class ApplicationContext:
                 if projection is not None
                 else (float(current_row["balance_kj"]) if current_row else 0.0)
             ),
-            candles=candles,
+            candles=candles if include_default_chart else (),
             treemap_items=tuple(
                 TreemapItemDTO(
                     key=item.key,

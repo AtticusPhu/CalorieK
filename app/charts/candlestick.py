@@ -20,6 +20,10 @@ except ImportError:  # pragma: no cover - exercised only in a reduced installati
 
 
 ColorMode = Literal["china", "international"]
+_SOURCE_LABELS = {
+    "actual": "实测", "theoretical": "模型估算", "theoretical_reverse": "模型反推",
+    "previous_close": "沿用前收盘", "": "未记录",
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,13 +51,15 @@ class CandlePoint:
 
 if pg is not None:
 
-    class _DateIndexAxis(pg.AxisItem):
+    class _CalendarAxis(pg.AxisItem):
         def __init__(self, *args: object, **kwargs: object) -> None:
             super().__init__(*args, **kwargs)
-            self._dates: tuple[date, ...] = ()
+            self._first: date | None = None
+            self._last: date | None = None
+            self._first_x = 0
 
-        def set_dates(self, dates: Sequence[date]) -> None:
-            self._dates = tuple(dates)
+        def set_span(self, first: date | None, last: date | None, first_x: int = 0) -> None:
+            self._first, self._last, self._first_x = first, last, first_x
             self.picture = None
             self.update()
 
@@ -64,11 +70,16 @@ if pg is not None:
             spacing: float,
         ) -> list[str]:
             del scale, spacing
+            if self._first is None or self._last is None:
+                return [""] * len(values)
+            span = (self._last - self._first).days
             labels: list[str] = []
             for value in values:
                 index = int(round(value))
-                if 0 <= index < len(self._dates) and abs(value - index) < 0.15:
-                    labels.append(self._dates[index].strftime("%m-%d"))
+                offset = index - self._first_x
+                if 0 <= offset <= span and abs(value - index) < 0.15:
+                    stamp = date.fromordinal(self._first.toordinal() + offset).isoformat()
+                    labels.append(stamp if self._first.year != self._last.year else stamp[5:])
                 else:
                     labels.append("")
             return labels
@@ -77,7 +88,7 @@ if pg is not None:
     class _CandlestickGraphicsItem(pg.GraphicsObject):
         def __init__(self) -> None:
             super().__init__()
-            self._data: tuple[CandlePoint, ...] = ()
+            self._data: dict[int, CandlePoint] = {}
             self._up = QColor("#DC2626")
             self._down = QColor("#059669")
             self._flat = QColor("#64748B")
@@ -85,13 +96,13 @@ if pg is not None:
 
         def set_data(
             self,
-            data: Sequence[CandlePoint],
+            data: dict[int, CandlePoint],
             up: QColor,
             down: QColor,
             flat: QColor,
         ) -> None:
             self.prepareGeometryChange()
-            self._data = tuple(data)
+            self._data = data
             self._up, self._down, self._flat = up, down, flat
             self._build_picture()
             self.update()
@@ -100,17 +111,18 @@ if pg is not None:
             picture = QPicture()
             painter = QPainter(picture)
             body_width = 0.62
-            for index, candle in enumerate(self._data):
+            up, down, flat = [(pg.mkPen(color, width=1.4), pg.mkBrush(color))
+                              for color in (self._up, self._down, self._flat)]
+            for index, candle in self._data.items():
                 if candle.close_kg > candle.open_kg:
-                    color = self._up
+                    pen, brush = up
                 elif candle.close_kg < candle.open_kg:
-                    color = self._down
+                    pen, brush = down
                 else:
-                    color = self._flat
+                    pen, brush = flat
 
-                pen = pg.mkPen(color, width=1.4)
                 painter.setPen(pen)
-                painter.setBrush(pg.mkBrush(color))
+                painter.setBrush(brush)
                 painter.drawLine(
                     pg.Point(index, candle.low_kg),
                     pg.Point(index, candle.high_kg),
@@ -152,11 +164,13 @@ class CandlestickChart(QWidget):
         self.setAccessibleName("体重日 K 线")
         self.setMinimumHeight(290)
         self._data: tuple[CandlePoint, ...] = ()
+        self._by_offset: dict[int, CandlePoint] = {}
+        self._bounds: tuple[date, date] | None = None
         self._color_mode: ColorMode = "china"
         self._display_unit: EnergyUnit = "kj"
 
         self._stack = QStackedLayout(self)
-        self._empty = QLabel("暂无可显示的体重日线\n录入实际体重后，这里会显示每日 OHLC。", self)
+        self._empty = QLabel("所选范围暂无有效日线", self)
         self._empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._empty.setObjectName("muted")
         self._empty.setWordWrap(True)
@@ -179,7 +193,7 @@ class CandlestickChart(QWidget):
             return
 
         pg.setConfigOptions(antialias=True)
-        self._axis = _DateIndexAxis(orientation="bottom")
+        self._axis = _CalendarAxis(orientation="bottom")
         self._plot = pg.PlotWidget(axisItems={"bottom": self._axis}, parent=self)
         self._plot.setBackground("#FFFFFF")
         self._plot.showGrid(x=True, y=True, alpha=0.14)
@@ -221,16 +235,51 @@ class CandlestickChart(QWidget):
             return
         up_hex, down_hex, flat_hex = candle_palette(self._color_mode)
         self._candles.set_data(
-            self._data, QColor(up_hex), QColor(down_hex), QColor(flat_hex)
+            self._by_offset, QColor(up_hex), QColor(down_hex), QColor(flat_hex)
         )
 
-    def set_data(self, data: Sequence[CandlePoint]) -> None:
+    def set_data(self, data: Sequence[CandlePoint], *, bounds: tuple[date, date] | None = None) -> None:
         points = tuple(data)
-        if points == self._data:
+        if points and bounds is None:
+            bounds = (points[0].local_date, points[-1].local_date)
+        changed = points != self._data
+        if not changed and bounds == self._bounds:
             self._update_accessibility()
             return
-        self._data = points
-        self._render()
+        self._bounds = bounds
+        if changed:
+            self._data = points
+            # Keep X=0 at the first available candle. Earlier empty dates have negative coordinates.
+            self._by_offset = {(p.local_date - points[0].local_date).days: p for p in points}
+        self._render(repaint=changed)
+
+    def _clear_cursor(self) -> None:
+        if self._v_line is not None:
+            self._v_line.hide()
+            self._h_line.hide()
+            QToolTip.hideText()
+
+    def focus_date(self, day: date) -> bool:
+        """Locate an exact cached date without opening a timeline or choosing a neighbor."""
+        self._clear_cursor()
+        if not self._data:
+            return False
+        x = (day - self._data[0].local_date).days
+        point = self._by_offset.get(x)
+        if point is None:
+            return False
+        if self._plot is not None:
+            (left, right), (bottom, top) = self._plot.viewRange()
+            if x < left or x > right:
+                half = max(0.5, (right - left) / 2)
+                self._plot.setXRange(x - half, x + half, padding=0)
+            if point.high_kg < bottom or point.low_kg > top:
+                mid = (point.low_kg + point.high_kg) / 2
+                half = max(0.1, (top - bottom) / 2, (point.high_kg - point.low_kg) * 0.6)
+                self._plot.setYRange(max(0.0, mid - half), mid + half, padding=0)
+            self._v_line.setPos(x)
+            self._v_line.show()
+        return True
 
     def set_display_unit(self, unit: str) -> None:
         """Change energy text only, preserving kg geometry and the view range."""
@@ -250,17 +299,23 @@ class CandlestickChart(QWidget):
             f"共 {len(self._data)} 天，最新 " + self._tooltip(self._data[-1])
         )
 
-    def _render(self) -> None:
+    def _render(self, *, repaint: bool) -> None:
+        self._clear_cursor()
         self._update_accessibility()
         if pg is None or self._plot is None or self._candles is None or self._axis is None:
             return
-        if not self._data:
+        if repaint:
+            self._paint_candles()
+        if not self._data or self._bounds is None:
+            self._axis.set_span(None, None)
             self._stack.setCurrentWidget(self._empty)
             return
 
-        self._axis.set_dates([item.local_date for item in self._data])
-        self._paint_candles()
-        self._plot.setXRange(-0.8, max(len(self._data) - 0.2, 1), padding=0.02)
+        first, last = self._bounds
+        origin = self._data[0].local_date
+        first_x, last_x = (first - origin).days, (last - origin).days
+        self._axis.set_span(first, last, first_x)
+        self._plot.setXRange(first_x - 0.8, last_x + 0.8, padding=0.02)
         lows = [item.low_kg for item in self._data]
         highs = [item.high_kg for item in self._data]
         span = max(max(highs) - min(lows), 0.2)
@@ -278,10 +333,10 @@ class CandlestickChart(QWidget):
         if not view.sceneBoundingRect().contains(event.scenePos()):
             return
         x = view.mapSceneToView(event.scenePos()).x()
-        index = int(round(x))
-        if 0 <= index < len(self._data) and abs(x - index) <= 0.5:
+        candle = self._by_offset.get(round(x))
+        if candle is not None:
             event.accept()
-            self.date_selected.emit(self._data[index].local_date)
+            self.date_selected.emit(candle.local_date)
 
     def _mouse_moved(self, event: tuple[object, ...]) -> None:
         if (
@@ -294,17 +349,16 @@ class CandlestickChart(QWidget):
         ):
             return
         scene_pos = event[0]
-        if not self._plot.sceneBoundingRect().contains(scene_pos):
-            self._v_line.hide()
-            self._h_line.hide()
+        view = self._plot.getViewBox()
+        if not view.sceneBoundingRect().contains(scene_pos):
+            self._clear_cursor()
             return
-        view_pos = self._plot.getPlotItem().vb.mapSceneToView(scene_pos)
+        view_pos = view.mapSceneToView(scene_pos)
         index = int(round(view_pos.x()))
-        if not 0 <= index < len(self._data):
-            self._v_line.hide()
-            self._h_line.hide()
+        candle = self._by_offset.get(index)
+        if candle is None:
+            self._clear_cursor()
             return
-        candle = self._data[index]
         self._v_line.setPos(index)
         self._h_line.setPos(view_pos.y())
         self._v_line.show()
@@ -313,18 +367,16 @@ class CandlestickChart(QWidget):
         QToolTip.showText(self._plot.mapToGlobal(viewport_pos), self._tooltip(candle), self._plot)
 
     def _tooltip(self, candle: CandlePoint) -> str:
-        actual_text = f"{candle.actual_weight_count} 次"
-        source_text = ""
-        if candle.open_source or candle.close_source:
-            source_text = f"\n来源：O {candle.open_source or '-'} / C {candle.close_source or '-'}"
+        opening = _SOURCE_LABELS.get(candle.open_source, candle.open_source)
+        closing = _SOURCE_LABELS.get(candle.close_source, candle.close_source)
         return (
-            f"{candle.local_date:%Y-%m-%d} · {candle.direction_text}\n"
+            f"{candle.local_date.isoformat()} · {candle.direction_text}\n"
             f"O {candle.open_kg:.2f}  H {candle.high_kg:.2f}  "
             f"L {candle.low_kg:.2f}  C {candle.close_kg:.2f} kg\n"
             f"摄入 {format_energy(candle.intake_kj, self._display_unit)}  "
             f"消耗 {format_energy(candle.burn_kj, self._display_unit)}\n"
             f"余额 {format_energy(candle.balance_kj, self._display_unit, signed=True)}  "
-            f"实际称重 {actual_text}{source_text}"
+            f"实际称重 {candle.actual_weight_count} 次\n来源：O {opening} / C {closing}"
         )
 
 

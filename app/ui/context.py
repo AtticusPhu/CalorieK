@@ -55,6 +55,32 @@ class CandleDTO:
     close_source: str = ""
 
 
+DEFAULT_CANDLE_DAYS = 90
+CANDLE_PRESETS = (30, DEFAULT_CANDLE_DAYS, 180, 365)
+
+
+@dataclass(frozen=True, slots=True)
+class CandleRange:
+    """Inclusive local calendar dates. This value never requests a model rebuild."""
+
+    start_day: date
+    end_day: date
+
+    def __post_init__(self) -> None:
+        if self.start_day > self.end_day:
+            raise ValueError("开始日期不能晚于结束日期")
+
+    @property
+    def days(self) -> int:
+        return (self.end_day - self.start_day).days + 1
+
+    @classmethod
+    def ending_on(cls, end_day: date, days: int = DEFAULT_CANDLE_DAYS) -> CandleRange:
+        if days < 1:
+            raise ValueError("日线范围至少为 1 天")
+        return cls(date.fromordinal(max(1, end_day.toordinal() - days + 1)), end_day)
+
+
 @dataclass(frozen=True, slots=True)
 class TreemapItemDTO:
     key: str
@@ -429,7 +455,9 @@ class UIContext(Protocol):
 
     def save_initial_profile(self, profile: ProfileDraft) -> None: ...
 
-    def get_dashboard(self, on_date: date | None = None) -> DashboardDTO: ...
+    def get_dashboard(self, on_date: date | None = None, *, include_default_chart: bool = True) -> DashboardDTO: ...
+
+    def get_chart_candles(self, window: CandleRange) -> tuple[CandleDTO, ...]: ...
 
     def list_intake_sources(
         self,
@@ -503,7 +531,10 @@ class UIContext(Protocol):
 
 __all__ = [
     "AnchorMode",
+    "CANDLE_PRESETS",
+    "DEFAULT_CANDLE_DAYS",
     "CandleDTO",
+    "CandleRange",
     "ColorMode",
     "DashboardDTO",
     "DailyRecordDTO",

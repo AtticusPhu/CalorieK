@@ -175,10 +175,12 @@ class HistoricalQueryService:
                 burn_kj=float(row["total_burn_kj"]),
                 balance_kj=float(row["balance_kj"]),
                 actual_weight_count=int(row["actual_weight_count"]),
-                open_source=str(row["open_source"]),
-                close_source=str(row["close_source"]),
+                open_source=row["open_source"] or "",
+                close_source=row["close_source"] or "",
             )
             for row in rows
+            # OHLC is nullable independently of the day's energy summary. Never substitute a prediction.
+            if all(row[field] is not None for field in ("open_kg", "high_kg", "low_kg", "close_kg"))
         )
         current_row = rows[-1] if rows and rows[-1]["date"] == end_day.isoformat() else None
         return candles, current_row

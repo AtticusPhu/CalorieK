@@ -2,66 +2,21 @@
 
 from datetime import date, timedelta
 
-from PySide6.QtCore import QDate, QSignalBlocker, Qt, QTimer, Signal
+from PySide6.QtCore import QSignalBlocker, Qt, QTimer, Signal
 from PySide6.QtWidgets import (
-    QAbstractItemView, QCalendarWidget, QComboBox, QDialog, QHBoxLayout, QHeaderView,
-    QLabel, QLineEdit, QMenu, QMessageBox, QPlainTextEdit, QPushButton, QStyle,
-    QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget, QWidgetAction,
+    QAbstractItemView, QComboBox, QDialog, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
+    QMessageBox, QPlainTextEdit, QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
 from app.energy_units import format_energy
 from app.nutrition import NUTRIENT_NAMES
 from .context import DailyRecordDTO, HistoryFilter, HistoryPage, RecordKey, UIContext
 from .daily_timeline import change_active_from_view, record_editor
+from .date_field import DateField
 from .nutrition import NUTRIENT_CAPTIONS
 
 
 _TYPES = {"food": "食品", "recipe": "食谱", "custom": "自定义饮食", "exercise": "运动", "weight": "体重"}
-
-
-class _DateField(QLineEdit):
-    """Keep the full Python date range editable, irrespective of a platform calendar's limits."""
-
-    def __init__(self, name: str, day: date) -> None:
-        super().__init__(day.isoformat())
-        self.setAccessibleName(name)
-        self.setPlaceholderText("YYYY-MM-DD")
-        self.setMaxLength(10)
-        self.setMaximumWidth(160)
-        action = self.addAction(self.style().standardIcon(QStyle.StandardPixmap.SP_ArrowDown),
-                                QLineEdit.ActionPosition.TrailingPosition)
-        action.setText(f"选择{name}")
-        action.setToolTip(action.text())
-        action.triggered.connect(self._choose_date)
-
-    def day(self) -> date:
-        try:
-            day = date.fromisoformat(self.text())
-            if self.text() == day.isoformat():
-                return day
-        except ValueError:
-            pass
-        raise ValueError(f"{self.accessibleName()}须为有效日期（YYYY-MM-DD）")
-
-    def _choose_date(self) -> None:
-        menu = QMenu(self)
-        calendar = QCalendarWidget()
-        calendar.setDateRange(QDate(1, 1, 1), QDate(9999, 12, 31))
-        selected = QDate.fromString(self.text(), "yyyy-MM-dd")
-        if selected.isValid():
-            calendar.setSelectedDate(selected)
-        item = QWidgetAction(menu)
-        item.setDefaultWidget(calendar)
-        menu.addAction(item)
-
-        def select(value: QDate) -> None:
-            self.setText(value.toString("yyyy-MM-dd"))
-            menu.close()
-
-        calendar.clicked.connect(select)
-        calendar.activated.connect(select)
-        menu.exec(self.mapToGlobal(self.rect().bottomLeft()))
-        menu.deleteLater()
 
 
 class HistoryCenterPage(QWidget):
@@ -88,8 +43,8 @@ class HistoryCenterPage(QWidget):
         for label, value in (("日期范围", "range"), ("单日", "day"), ("全部日期（含未来）", "all")):
             self.mode.addItem(label, value)
         today = date.today()
-        self.start = _DateField("开始日期", today - timedelta(days=29))
-        self.end = _DateField("结束日期", today)
+        self.start = DateField("开始日期", today - timedelta(days=29))
+        self.end = DateField("结束日期", today)
         self.until = QLabel("至")
         for widget in (self.mode, self.start, self.until, self.end):
             dates.addWidget(widget)
@@ -208,6 +163,17 @@ class HistoryCenterPage(QWidget):
 
     def refresh(self) -> None:
         self._queue(0)
+
+    def show_date_range(self, start_day: date, end_day: date) -> None:
+        """An explicit chart drill-down; ordinary sidebar visits keep this page's own filters."""
+        self._index, self._focus, self._missing = 0, None, None
+        self.mode.setCurrentIndex(self.mode.findData("day" if start_day == end_day else "range"))
+        self.start.setText(start_day.isoformat())
+        self.end.setText(end_day.isoformat())
+        self.kind.setCurrentIndex(self.kind.findData("all"))
+        self.activity.setCurrentIndex(self.activity.findData("all"))
+        self.search.clear()
+        self.refresh()  # Replaces any queued filter edits with one read.
 
     def reset_source(self) -> None:
         # A restored database may reuse a numeric ID for an unrelated fact.

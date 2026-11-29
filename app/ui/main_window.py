@@ -24,7 +24,7 @@ from PySide6.QtWidgets import (
 
 from app.version import APP_DISPLAY_NAME
 
-from .context import UIContext
+from .context import CandleRange, UIContext
 from .dashboard import DashboardPage
 from .food_library import FoodLibraryPage
 from .exercise_library import ExerciseLibraryPage
@@ -119,6 +119,7 @@ class MainWindow(QMainWindow):
             lambda: self.statusBar().showMessage("记录已保存。", 5000)
         )
         self.history_page.data_changed.connect(self.dashboard_page.refresh_after_record_change)
+        self.dashboard_page.candle_range.records_requested.connect(self._open_chart_records)
         self.food_library_page.data_changed.connect(self._food_library_changed)
         self.recipe_library_page.data_changed.connect(self._recipe_library_changed)
         self.exercise_library_page.data_changed.connect(self._exercise_library_changed)
@@ -212,6 +213,10 @@ class MainWindow(QMainWindow):
         refresh = getattr(self.pages.currentWidget(), "refresh", None)
         if callable(refresh):
             refresh()
+
+    def _open_chart_records(self, window: CandleRange) -> None:
+        self.history_page.show_date_range(window.start_day, window.end_day)
+        self.navigate("history")
 
     def refresh_all(self) -> None:
         """Reload all derived and library views after a restore or mutation."""
