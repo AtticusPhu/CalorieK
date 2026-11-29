@@ -307,8 +307,8 @@ class Database:
 
     invalidate_from = mark_dirty
 
-    def get_dirty_from_date(self) -> str | None:
-        with self.connection() as connection:
+    def get_dirty_from_date(self, *, connection: sqlite3.Connection | None = None) -> str | None:
+        with (nullcontext(connection) if connection is not None else self.connection()) as connection:
             row = connection.execute(
                 "SELECT dirty_from_date FROM recalculation_state WHERE id = 1"
             ).fetchone()

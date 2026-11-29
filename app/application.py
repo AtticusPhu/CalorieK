@@ -18,10 +18,11 @@ from app.nutrition import (
     DailyNutrition, NutritionContribution, aggregate_contributions, food_contribution, legacy_food_available,
 )
 from app.paths import database_path, ensure_data_dir, save_data_dir_preference
+from app.profile_revisions import ProfilePeriod, RevisionChange, RevisionPreview
 from app.services.backup_service import BackupService
 from app.services.daily_metrics_service import DailyMetricsService
 from app.services.exercise_service import ExerciseService
-from app.services.fact_dates import LAST_CALCULABLE_DAY, validate_fact_change
+from app.services.fact_dates import cached_calculation_horizon, validate_fact_change
 from app.services.food_service import FoodService
 from app.services.historical_query_service import HistoricalQueryService
 from app.services.nutrition_service import NutritionService
@@ -119,6 +120,17 @@ class ApplicationContext:
 
     def has_profile(self) -> bool:
         return self.profile.is_initialized()
+
+    def list_profile_periods(self) -> tuple[ProfilePeriod, ...]:
+        return self.profile.revision_periods()
+
+    def preview_profile_revision(self, change: RevisionChange) -> RevisionPreview:
+        return self.profile.preview_revision(change, pending_through=self._pending_recalculation_through)
+
+    def save_profile_revision(self, preview: RevisionPreview) -> int:
+        revision_id = self.profile.save_revision(preview, pending_through=self._pending_recalculation_through)
+        self._recalculate_after_save(preview.rebuild_through)
+        return revision_id
 
     def _ensure_calculated(self, through: date, *, refresh_model: bool = False) -> None:
         pending = self._pending_recalculation_through
@@ -358,13 +370,7 @@ class ApplicationContext:
                     connection, target, previous_day=old_day,
                     weight=weight_id is not None, active_weight_id=weight_id,
                 )
-            # An uncached legacy future fact (even date.max) need not generate
-            # future candles just to correct it. Keep existing valid cache dates.
-            cached = connection.execute(
-                "SELECT MAX(date) FROM daily_metrics_cache WHERE date <= ?", (LAST_CALCULABLE_DAY,),
-            ).fetchone()[0]
-        today = date.today()
-        return max(today, date.fromisoformat(cached)) if cached else today
+            return cached_calculation_horizon(connection, date.today())
 
     def _rebuild_record_edit(self, through: date, record: DailyRecordDTO) -> None:
         try:

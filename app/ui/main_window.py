@@ -124,6 +124,7 @@ class MainWindow(QMainWindow):
         self.recipe_library_page.data_changed.connect(self._recipe_library_changed)
         self.exercise_library_page.data_changed.connect(self._exercise_library_changed)
         self.settings_page.settings_saved.connect(self._settings_changed)
+        self.settings_page.revision_saved.connect(self.dashboard_page.refresh_after_record_change)
         self.settings_page.data_restored.connect(self.refresh_all)
 
         self._install_shortcuts()

@@ -16,6 +16,7 @@ from typing import Literal, Protocol, Sequence, runtime_checkable
 from app.energy_units import DEFAULT_KJ_PER_KG, EnergyUnit
 from app.intake_edits import CustomIntakeEdit, IntakeSnapshotEdit
 from app.nutrition import DailyNutrition, NutritionContribution
+from app.profile_revisions import ProfilePeriod, RevisionChange, RevisionPreview
 
 
 ColorMode = Literal["china", "international"]
@@ -454,6 +455,12 @@ class UIContext(Protocol):
     def has_profile(self) -> bool: ...
 
     def save_initial_profile(self, profile: ProfileDraft) -> None: ...
+
+    def list_profile_periods(self) -> tuple[ProfilePeriod, ...]: ...
+
+    def preview_profile_revision(self, change: RevisionChange) -> RevisionPreview: ...
+
+    def save_profile_revision(self, preview: RevisionPreview) -> int: ...
 
     def get_dashboard(self, on_date: date | None = None, *, include_default_chart: bool = True) -> DashboardDTO: ...
 

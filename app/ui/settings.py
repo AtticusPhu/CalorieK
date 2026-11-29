@@ -30,6 +30,7 @@ from app.energy_units import kcal_to_kj, normalize_energy_unit
 
 from .context import PostCommitRecalculationError, SettingsDTO, SettingsDraft, UIContext
 from .numeric_input import EnergySpinBox, PreciseDoubleSpinBox
+from .profile_history import ProfileHistoryDialog
 
 
 _T = TypeVar("_T")
@@ -39,6 +40,7 @@ class SettingsPage(QWidget):
     """Edit effective settings and expose safe backup/restore/export actions."""
 
     settings_saved = Signal(bool)
+    revision_saved = Signal(bool)
     data_restored = Signal()
 
     def __init__(self, context: UIContext, parent: QWidget | None = None) -> None:
@@ -51,7 +53,7 @@ class SettingsPage(QWidget):
 
         title = QLabel("设置")
         title.setObjectName("pageTitle")
-        helper = QLabel("资料修改会形成新的有效配置；历史原始事件和营养快照保持不变。")
+        helper = QLabel("保存此处的个人资料从今天生效。要修正过去的资料或新增历史生效日，请打开历史资料版本。")
         helper.setObjectName("muted")
         helper.setWordWrap(True)
 
@@ -104,6 +106,9 @@ class SettingsPage(QWidget):
         self.sleep_multiplier_spin.setSingleStep(0.05)
         self.sleep_multiplier_spin.setAccessibleName("睡眠消耗系数")
         profile_form.addRow("sleep multiplier *", self.sleep_multiplier_spin)
+        self.history_button = QPushButton("历史资料版本…")
+        self.history_button.clicked.connect(self._open_profile_history)
+        profile_form.addRow(self.history_button)
 
         visual_group = QGroupBox("显示单位与图表颜色")
         visual_form = QFormLayout(visual_group)
@@ -232,14 +237,7 @@ class SettingsPage(QWidget):
         except Exception as exc:
             QMessageBox.warning(self, "设置未载入", f"无法读取当前设置。\n\n{exc}")
             return
-        self._settings = settings
-        self._set_combo_data(self.sex_combo, settings.sex)
-        self.birth_edit.setDate(QDate(settings.birth_date.year, settings.birth_date.month, settings.birth_date.day))
-        self.height_spin.setValue(settings.height_cm)
-        self.wake_edit.setTime(QTime(settings.wake_time.hour, settings.wake_time.minute))
-        self.sleep_edit.setTime(QTime(settings.sleep_time.hour, settings.sleep_time.minute))
-        self.awake_spin.setValue(settings.awake_multiplier)
-        self.sleep_multiplier_spin.setValue(settings.sleep_multiplier)
+        self._load_profile_fields(settings)
         self._set_combo_data(self.candle_mode_combo, settings.candle_color_mode)
         self._set_combo_data(self.treemap_mode_combo, settings.treemap_color_mode)
         self._set_combo_data(self.energy_unit_combo, normalize_energy_unit(settings.energy_display_unit))
@@ -248,6 +246,51 @@ class SettingsPage(QWidget):
         self.data_directory_edit.setText(str(settings.data_directory))
         self.status_label.setText("已载入当前设置。")
         self._loaded = True
+        self.save_button.setEnabled(True)
+
+    def _load_profile_fields(self, settings: SettingsDTO) -> None:
+        self._settings = settings
+        self._set_combo_data(self.sex_combo, settings.sex)
+        birth = QDate(settings.birth_date.year, settings.birth_date.month, settings.birth_date.day)
+        if birth < self.birth_edit.minimumDate():
+            self.birth_edit.setMinimumDate(birth)
+        self.birth_edit.setDate(birth)
+        self.height_spin.setValue(settings.height_cm)
+        self.wake_edit.setTime(QTime(settings.wake_time.hour, settings.wake_time.minute))
+        self.sleep_edit.setTime(QTime(settings.sleep_time.hour, settings.sleep_time.minute))
+        self.awake_spin.setValue(settings.awake_multiplier)
+        self.sleep_multiplier_spin.setValue(settings.sleep_multiplier)
+
+    def _profile_inputs(self) -> dict:
+        return dict(
+            sex=str(self.sex_combo.currentData()), birth_date=self.birth_edit.date().toPython(),
+            height_cm=self.height_spin.value(),
+            wake_time=self._schedule_value(self.wake_edit, self._settings.wake_time if self._settings else None),
+            sleep_time=self._schedule_value(self.sleep_edit, self._settings.sleep_time if self._settings else None),
+            awake_multiplier=self.awake_spin.value(), sleep_multiplier=self.sleep_multiplier_spin.value(),
+        )
+
+    def _open_profile_history(self) -> None:
+        if self._settings is None or not self.save_button.isEnabled():
+            QMessageBox.warning(self, "请重新载入", "请先重新载入当前设置。")
+            return
+        if any(value != getattr(self._settings, name) for name, value in self._profile_inputs().items()):
+            QMessageBox.warning(self, "个人资料尚未保存", "请先保存或放弃当前个人资料的更改。")
+            return
+        dialog = ProfileHistoryDialog(self._context, self)
+        dialog.revision_saved.connect(self._profile_revision_saved)
+        dialog.exec()
+        dialog.deleteLater()
+
+    def _profile_revision_saved(self, pending: bool) -> None:
+        try:
+            # Only refresh profile fields; don't discard unrelated unsaved preferences.
+            self._load_profile_fields(self._context.get_settings())
+            self.status_label.setText("资料版本已保存，图表待重算。" if pending else "资料版本已保存。")
+        except Exception as exc:
+            self.save_button.setEnabled(False)
+            self.status_label.setText(f"资料版本已保存。请重新载入设置后再编辑：{exc}")
+        self.revision_saved.emit(pending)
 
     def refresh(self) -> None:
         self.load()
@@ -297,13 +340,7 @@ class SettingsPage(QWidget):
             if answer != QMessageBox.StandardButton.Yes:
                 return
         draft = SettingsDraft(
-            sex=str(self.sex_combo.currentData()),
-            birth_date=self.birth_edit.date().toPython(),
-            height_cm=self.height_spin.value(),
-            wake_time=self._schedule_value(self.wake_edit, self._settings.wake_time if self._settings else None),
-            sleep_time=self._schedule_value(self.sleep_edit, self._settings.sleep_time if self._settings else None),
-            awake_multiplier=self.awake_spin.value(),
-            sleep_multiplier=self.sleep_multiplier_spin.value(),
+            **self._profile_inputs(),
             candle_color_mode=str(self.candle_mode_combo.currentData()),  # type: ignore[arg-type]
             treemap_color_mode=str(self.treemap_mode_combo.currentData()),  # type: ignore[arg-type]
             kj_per_kg=self.energy_per_kg_spin.energy_kj(),

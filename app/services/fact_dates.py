@@ -12,6 +12,14 @@ FIRST_CALCULABLE_DAY = (date.min + timedelta(days=89)).isoformat()
 LAST_CALCULABLE_DAY = (date.max - timedelta(days=2)).isoformat()
 
 
+def cached_calculation_horizon(connection: sqlite3.Connection, today: date) -> date:
+    """Include existing valid future cache, never extend a rebuild for a raw future fact."""
+    cached = connection.execute(
+        "SELECT MAX(date) FROM daily_metrics_cache WHERE date <= ?", (LAST_CALCULABLE_DAY,),
+    ).fetchone()[0]
+    return max(today, date.fromisoformat(cached)) if cached else today
+
+
 def validate_actual_day(day: str, previous_day: str | None = None) -> None:
     if date.fromisoformat(day).isoformat() != day:
         raise ValueError(f"无效的记录日期 {day}。记录未修改。")
@@ -40,6 +48,19 @@ def validate_initial_anchor(connection: sqlite3.Connection, day: str, revision: 
     validate_actual_day(day)
     existing = connection.execute("SELECT MIN(local_date) FROM weight_measurements WHERE active = 1").fetchone()[0]
     first = min(existing, day) if existing is not None else day
+    _check_profile_coverage(connection, first, revision)
+
+
+def active_profile_anchor(connection: sqlite3.Connection, revision: str) -> date:
+    first = connection.execute("SELECT MIN(local_date) FROM weight_measurements WHERE active = 1").fetchone()[0]
+    if first is None:
+        raise ValueError("缺少实际称重锚点。请先恢复或补录称重。")
+    validate_actual_day(first)
+    _check_profile_coverage(connection, first, revision)
+    return date.fromisoformat(first)
+
+
+def _check_profile_coverage(connection: sqlite3.Connection, first: str, revision: str) -> None:
     if first < revision:
         raise ValueError(f"首个称重日 {first} 早于资料生效日 {revision}。记录未修改。")
     _check_dependents(connection, date.min.isoformat(), first)
