@@ -1,6 +1,5 @@
 """Persist an intentional source snapshot and its invalidation atomically."""
 
-from collections.abc import Mapping
 from datetime import date, datetime
 import sqlite3
 from math import isfinite
@@ -16,11 +15,11 @@ def save_source_snapshot(
     connection: sqlite3.Connection,
     *,
     source_type: str,
-    source_id: int,
+    source_id: int | None,
     name: str,
     amount: float,
     unit: str,
-    nutrients: Mapping[str, float],
+    energy_kj: float,
     composition: NutritionContribution,
     occurred_at: datetime | date | str | None,
     meal_type: str,
@@ -41,16 +40,13 @@ def save_source_snapshot(
         )
     else:
         occurred_value, local_date = normalize_datetime(occurred_at)
-    if any(not isfinite(float(value)) or float(value) < 0 for value in nutrients.values()):
-        raise ValueError("snapshot totals must be finite and non-negative")
+    if not isfinite(energy_kj) or energy_kj < 0:
+        raise ValueError("snapshot energy must be finite and non-negative")
     values = dict(
         occurred_at=occurred_value, local_date=local_date, source_type=source_type,
         source_id=source_id, meal_type=meal_type, name_snapshot=name, amount=amount,
-        unit=unit, kj_snapshot=nutrients["kj"], protein_snapshot=nutrients["protein"],
-        fat_snapshot=nutrients["fat"], carb_snapshot=nutrients["carb"],
-        fiber_snapshot=nutrients["fiber"], note=note,
-        **dict(zip(NUTRIENT_NAMES, composition.values.as_tuple(), strict=True)),
-        nutrition_complete=int(composition.complete),
+        unit=unit, kj_snapshot=energy_kj, note=note,
+        **dict(zip((*NUTRIENT_NAMES, "nutrition_complete"), composition.snapshot_values(), strict=True)),
     )
     if old is not None and all(old[field] == value for field, value in values.items()):
         return int(old["id"])

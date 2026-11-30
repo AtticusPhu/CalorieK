@@ -28,7 +28,7 @@ from PySide6.QtWidgets import (
 from .context import FoodDTO, FoodDraft, UIContext
 from .numeric_input import EnergySpinBox, PreciseDoubleSpinBox
 from .nutrition import NUTRIENT_CAPTIONS, OptionalNutrientEditor
-from app.nutrition import FOOD_NUTRIENT_FIELDS, LEGACY_FOOD_FIELDS, format_nutrient
+from app.nutrition import FOOD_NUTRIENT_FIELDS, format_nutrient
 from app.energy_units import energy_to_display, energy_unit_label, kcal_to_kj
 
 
@@ -44,7 +44,6 @@ class FoodEditorDialog(QDialog):
         super().__init__(parent)
         self._context = context
         self._food = food
-        self._volume_compat = bool(food and food.legacy_nutrition_available and food.basis_unit == "ml")
         self._energy_unit = context.get_energy_display_unit()
         self.saved_food: FoodDTO | None = None
         self.setWindowTitle("编辑食品" if food else "新建食品")
@@ -108,38 +107,20 @@ class FoodEditorDialog(QDialog):
         self.energy_spin.setAccessibleName(
             f"食品能量（{energy_unit_label(self._energy_unit)}）"
         )
-        form.addRow("能量 *", self.energy_spin)
-        nutrient_note = QLabel(
-            "营养（原 ml 基准）：已有体积基准营养可直接按份量计算，不换算为克。"
-            if self._volume_compat else
-            "营养（每 100g）：未填写表示未知。兼容食品已有值包括零继续有效；"
-            "ml 食品的每 100g 数据因缺少密度不能用于体积摄入。"
-        )
+        form.addRow("基准能量 *", self.energy_spin)
+        nutrient_note = QLabel("营养按每 100g 或每 100ml 填写；留空表示未知。")
         nutrient_note.setWordWrap(True)
         form.addRow(nutrient_note)
         self.nutrient_editors: dict[str, OptionalNutrientEditor] = {}
-        self._initial_nutrients = {}
-        for field, old, caption in zip(FOOD_NUTRIENT_FIELDS, LEGACY_FOOD_FIELDS, NUTRIENT_CAPTIONS, strict=True):
-            value = getattr(food, field) if food else None
-            reference = "100g"
-            if food and food.legacy_nutrition_available and value is None:
-                value = getattr(food, old)
-                if self._volume_compat:
-                    reference = "食品基准 (ml)"
-                else:
-                    value *= 100.0 / food.basis_amount
-            editor = OptionalNutrientEditor(caption, value)
-            editor.known.setAccessibleName(f"{caption} / {reference} 已知")
-            editor.spin.setAccessibleName(f"{caption} / {reference} 克数")
-            if food and food.legacy_nutrition_available:
-                editor.known.setEnabled(False)
-                editor.known.setToolTip("已存兼容营养值继续有效，无法用空值抹去该来源。")
-            if self._volume_compat and getattr(food, field) is not None:
-                editor.setEnabled(False)
-                reference = "100g（无密度，不能换算 ml）"
-            self._initial_nutrients[field] = value
+        self._nutrient_labels: dict[str, QLabel] = {}
+        for field, caption in zip(FOOD_NUTRIENT_FIELDS, NUTRIENT_CAPTIONS, strict=True):
+            editor = OptionalNutrientEditor(caption, getattr(food, field) if food else None)
+            label = QLabel()
             self.nutrient_editors[field] = editor
-            form.addRow(f"{caption} / {reference}", editor)
+            self._nutrient_labels[field] = label
+            form.addRow(label, editor)
+        self.basis_unit_combo.currentIndexChanged.connect(self._update_nutrient_labels)
+        self._update_nutrient_labels()
 
         self.serving_spin = self._number_spin(
             0.1,
@@ -183,6 +164,14 @@ class FoodEditorDialog(QDialog):
         self.resize(620, 700)
         self.name_edit.setFocus()
 
+    def _update_nutrient_labels(self, *_args: object) -> None:
+        unit = self.basis_unit_combo.currentData()
+        for field, caption in zip(FOOD_NUTRIENT_FIELDS, NUTRIENT_CAPTIONS, strict=True):
+            label = f"{caption} / 100{unit}"
+            self._nutrient_labels[field].setText(label)
+            self.nutrient_editors[field].known.setAccessibleName(f"{label} 已知")
+            self.nutrient_editors[field].spin.setAccessibleName(f"{label} 克数")
+
     @staticmethod
     def _number_spin(
         minimum: float,
@@ -211,19 +200,7 @@ class FoodEditorDialog(QDialog):
             self.category_combo.setFocus()
             return
 
-        legacy_values = {field: getattr(self._food, field) if self._food else 0.0 for field in LEGACY_FOOD_FIELDS}
-        metadata = {}
-        for field, old in zip(FOOD_NUTRIENT_FIELDS, LEGACY_FOOD_FIELDS, strict=True):
-            value = self.nutrient_editors[field].value()
-            original = getattr(self._food, field) if self._food else None
-            if self._volume_compat:
-                metadata[field] = original
-                if original is None:
-                    legacy_values[old] = value
-            elif self._food and value == self._initial_nutrients[field] and self.basis_amount_spin.value() == self._food.basis_amount:
-                metadata[field] = original
-            else:
-                metadata[field] = value
+        nutrients = {field: editor.value() for field, editor in self.nutrient_editors.items()}
         draft = FoodDraft(
             food_id=self._food.food_id if self._food else None,
             name=name,
@@ -232,10 +209,9 @@ class FoodEditorDialog(QDialog):
             basis_amount=self.basis_amount_spin.value(),
             basis_unit=str(self.basis_unit_combo.currentData()),  # type: ignore[arg-type]
             kj=self.energy_spin.energy_kj(),
-            **legacy_values,
             default_serving=self.serving_spin.value(),
             is_favorite=self.favorite_check.isChecked(),
-            **metadata,
+            **nutrients,
         )
         save = self.buttons.button(QDialogButtonBox.StandardButton.Save)
         save.setEnabled(False)
@@ -259,10 +235,10 @@ class FoodLibraryPage(QWidget):
         "品牌",
         "基准",
         "能量",
-        "蛋白质（食品基准）",
-        "纤维（食品基准）",
-        "脂肪（食品基准）",
-        "碳水（食品基准）",
+        "蛋白质（每 100 单位）",
+        "纤维（每 100 单位）",
+        "脂肪（每 100 单位）",
+        "碳水（每 100 单位）",
         "收藏",
         "状态",
     )
@@ -372,7 +348,10 @@ class FoodLibraryPage(QWidget):
                 food.brand or "—",
                 f"{food.basis_amount:.2f} {food.basis_unit}",
                 f"{energy_to_display(food.kj, self._energy_unit):.2f}",
-                *(format_nutrient(value) for value in food.basis_nutrition.values.as_tuple()),
+                *(
+                    f"{format_nutrient(value)} / 100{food.basis_unit}" if value is not None else "未知"
+                    for value in (getattr(food, field) for field in FOOD_NUTRIENT_FIELDS)
+                ),
                 "是" if food.is_favorite else "否",
                 "正常" if food.active else "已停用",
             )

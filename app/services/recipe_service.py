@@ -10,7 +10,7 @@ from typing import Any
 
 from app.db.database import Database, now_iso
 from app.nutrition import aggregate_contributions, food_contribution
-from app.services.food_service import normalize_meal_type
+from app.services.food_service import food_energy_kj, normalize_meal_type
 from app.services.intake_snapshot import save_source_snapshot
 
 
@@ -32,14 +32,16 @@ class RecipeService:
         self,
         connection: sqlite3.Connection,
         items: Iterable[Mapping[str, Any] | tuple[Any, ...]],
-    ) -> list[tuple[int, float, str]]:
-        result: list[tuple[int, float, str]] = []
+        *,
+        allow_empty: bool = False,
+    ) -> list[tuple[dict[str, Any], float, str]]:
+        result: list[tuple[dict[str, Any], float, str]] = []
         for raw_item in items:
             food_id, amount, requested_unit = self._coerce_item(raw_item)
             if not math.isfinite(amount) or amount <= 0:
                 raise ValueError("recipe item amount must be a finite positive number")
             food = connection.execute(
-                "SELECT id, basis_unit FROM foods WHERE id = ? AND active = 1",
+                "SELECT * FROM foods WHERE id = ? AND active = 1",
                 (food_id,),
             ).fetchone()
             if food is None:
@@ -49,8 +51,8 @@ class RecipeService:
                 raise ValueError(
                     f"food {food_id} is measured in {food['basis_unit']}, not {unit}"
                 )
-            result.append((food_id, amount, unit))
-        if not result:
+            result.append((dict(food), amount, unit))
+        if not result and not allow_empty:
             raise ValueError("recipe must contain at least one item")
         return result
 
@@ -81,8 +83,8 @@ class RecipeService:
                 ) VALUES (?, ?, ?, ?, ?, ?, 1)
                 """,
                 (
-                    (recipe_id, food_id, amount, unit, timestamp, timestamp)
-                    for food_id, amount, unit in normalized_items
+                    (recipe_id, food["id"], amount, unit, timestamp, timestamp)
+                    for food, amount, unit in normalized_items
                 ),
             )
             return recipe_id
@@ -98,8 +100,7 @@ class RecipeService:
             result = dict(row)
             item_rows = connection.execute(
                 """
-                SELECT ri.*, f.name AS food_name, f.basis_amount, f.basis_unit,
-                       f.kj, f.protein_g, f.fat_g, f.carb_g, f.fiber_g
+                SELECT ri.*, f.name AS food_name, f.basis_amount, f.basis_unit, f.kj
                 FROM recipe_items ri JOIN foods f ON f.id = ri.food_id
                 WHERE ri.recipe_id = ? AND ri.active = 1 ORDER BY ri.id
                 """,
@@ -202,59 +203,12 @@ class RecipeService:
                     ) VALUES (?, ?, ?, ?, ?, ?, 1)
                     """,
                     (
-                        (recipe_id, food_id, amount, unit, timestamp, timestamp)
-                        for food_id, amount, unit in normalized_items
+                        (recipe_id, food["id"], amount, unit, timestamp, timestamp)
+                        for food, amount, unit in normalized_items
                     ),
                 )
 
     replace_recipe_items = update_recipe
-
-    @staticmethod
-    def _finalize_totals(
-        totals: dict[str, Any], *, total_weight_g: float, total_volume_ml: float
-    ) -> dict[str, Any]:
-        """Attach dimensionally honest amount and per-100 reference values."""
-
-        totals["total_weight_g"] = total_weight_g
-        totals["total_volume_ml"] = total_volume_ml
-        if total_weight_g > 0 and total_volume_ml == 0:
-            normalization_amount = total_weight_g
-            totals["normalization_unit"] = "g"
-        elif total_volume_ml > 0 and total_weight_g == 0:
-            normalization_amount = total_volume_ml
-            totals["normalization_unit"] = "ml"
-        else:
-            # A density conversion is unknown, so g and ml must not be added and
-            # presented as a weight or used for a per-100 normalization.
-            normalization_amount = 0.0
-            totals["normalization_unit"] = None
-        totals["total_amount"] = (
-            normalization_amount
-            if normalization_amount > 0
-            else total_weight_g + total_volume_ml
-        )
-        if normalization_amount > 0:
-            per_factor = 100.0 / normalization_amount
-            totals.update(
-                {
-                    "per_100g_kj": totals["kj"] * per_factor,
-                    "per_100g_protein_g": totals["protein_g"] * per_factor,
-                    "per_100g_fat_g": totals["fat_g"] * per_factor,
-                    "per_100g_carb_g": totals["carb_g"] * per_factor,
-                    "per_100g_fiber_g": totals["fiber_g"] * per_factor,
-                }
-            )
-        else:
-            totals.update(
-                {
-                    "per_100g_kj": 0.0,
-                    "per_100g_protein_g": 0.0,
-                    "per_100g_fat_g": 0.0,
-                    "per_100g_carb_g": 0.0,
-                    "per_100g_fiber_g": 0.0,
-                }
-            )
-        return totals
 
     def soft_delete_recipe(self, recipe_id: int) -> None:
         with self.db.transaction() as connection:
@@ -275,22 +229,45 @@ class RecipeService:
                 raise LookupError(f"recipe {recipe_id} does not exist")
 
     @staticmethod
+    def _totals(items: Iterable[tuple[dict[str, Any], float, str]]) -> dict[str, Any]:
+        energy_kj = total_weight_g = total_volume_ml = 0.0
+        contributions = []
+        for food, amount, unit in items:
+            if unit != food["basis_unit"]:
+                raise ValueError(f"recipe ingredient unit does not match food {food['id']}")
+            if unit == "g":
+                total_weight_g += amount
+            else:
+                total_volume_ml += amount
+            energy_kj += food_energy_kj(food, amount)
+            contributions.append(food_contribution(food, amount))
+        if not all(map(math.isfinite, (energy_kj, total_weight_g, total_volume_ml))):
+            raise ValueError("recipe totals must be finite")
+
+        normalization_unit = None
+        total_amount = None
+        if total_weight_g > 0 and total_volume_ml == 0:
+            normalization_unit, total_amount = "g", total_weight_g
+        elif total_volume_ml > 0 and total_weight_g == 0:
+            normalization_unit, total_amount = "ml", total_volume_ml
+        return {
+            "kj": energy_kj,
+            "composition": aggregate_contributions(contributions),
+            "total_weight_g": total_weight_g,
+            "total_volume_ml": total_volume_ml,
+            "normalization_unit": normalization_unit,
+            "total_amount": total_amount,
+        }
+
+    @staticmethod
     def _calculate_with_connection(
         connection: sqlite3.Connection, recipe_id: int
     ) -> dict[str, Any]:
-        recipe = connection.execute(
-            "SELECT id FROM recipes WHERE id = ?", (recipe_id,)
-        ).fetchone()
-        if recipe is None:
+        if connection.execute("SELECT 1 FROM recipes WHERE id = ?", (recipe_id,)).fetchone() is None:
             raise LookupError(f"recipe {recipe_id} does not exist")
         rows = connection.execute(
             """
-            SELECT ri.amount, ri.unit, f.basis_amount, f.basis_unit,
-                   f.kj, f.protein_g, f.fat_g, f.carb_g, f.fiber_g,
-                   f.protein_g_per_100g, f.fiber_g_per_100g,
-                   f.fat_g_per_100g, f.carbs_g_per_100g,
-                   f.created_at, f.is_builtin, f.builtin_key,
-                   (SELECT applied_at FROM schema_version WHERE version = 3) AS v3_applied_at
+            SELECT f.*, ri.amount AS recipe_amount, ri.unit AS recipe_unit
             FROM recipe_items ri JOIN foods f ON f.id = ri.food_id
             WHERE ri.recipe_id = ? AND ri.active = 1
             ORDER BY ri.id
@@ -299,33 +276,8 @@ class RecipeService:
         ).fetchall()
         if not rows:
             raise ValueError(f"recipe {recipe_id} has no active items")
-        totals: dict[str, Any] = {
-            "kj": 0.0,
-            "protein_g": 0.0,
-            "fat_g": 0.0,
-            "carb_g": 0.0,
-            "fiber_g": 0.0,
-        }
-        total_weight_g = 0.0
-        total_volume_ml = 0.0
-        for row in rows:
-            factor = float(row["amount"]) / float(row["basis_amount"])
-            if row["unit"] == "g":
-                total_weight_g += float(row["amount"])
-            else:
-                total_volume_ml += float(row["amount"])
-            totals["kj"] += float(row["kj"]) * factor
-            totals["protein_g"] += float(row["protein_g"]) * factor
-            totals["fat_g"] += float(row["fat_g"]) * factor
-            totals["carb_g"] += float(row["carb_g"]) * factor
-            totals["fiber_g"] += float(row["fiber_g"]) * factor
-        totals["composition"] = aggregate_contributions(
-            food_contribution(dict(row), float(row["amount"])) for row in rows
-        )
-        return RecipeService._finalize_totals(
-            totals,
-            total_weight_g=total_weight_g,
-            total_volume_ml=total_volume_ml,
+        return RecipeService._totals(
+            (dict(row), float(row["recipe_amount"]), str(row["recipe_unit"])) for row in rows
         )
 
     def calculate_nutrition(self, recipe_id: int) -> dict[str, Any]:
@@ -337,50 +289,9 @@ class RecipeService:
     def calculate_items(
         self, items: Iterable[Mapping[str, Any] | tuple[Any, ...]]
     ) -> dict[str, Any]:
-        """Preview totals for an unsaved recipe using current food values."""
-
+        """Preview using the same calculation as a stored recipe."""
         with self.db.connection() as connection:
-            normalized_items = self._validated_items(connection, items)
-            totals: dict[str, Any] = {
-                "kj": 0.0,
-                "protein_g": 0.0,
-                "fat_g": 0.0,
-                "carb_g": 0.0,
-                "fiber_g": 0.0,
-            }
-            total_weight_g = 0.0
-            total_volume_ml = 0.0
-            contributions = []
-            for food_id, amount, unit in normalized_items:
-                food = connection.execute(
-                    """
-                    SELECT basis_amount, basis_unit, kj, protein_g, fat_g, carb_g, fiber_g,
-                           protein_g_per_100g, fiber_g_per_100g, fat_g_per_100g, carbs_g_per_100g,
-                           created_at, is_builtin, builtin_key,
-                           (SELECT applied_at FROM schema_version WHERE version = 3) AS v3_applied_at
-                    FROM foods WHERE id = ? AND active = 1
-                    """,
-                    (food_id,),
-                ).fetchone()
-                if food is None:  # Defensive against a concurrent catalogue edit.
-                    raise LookupError(f"active food {food_id} does not exist")
-                factor = amount / float(food["basis_amount"])
-                if unit == "g":
-                    total_weight_g += amount
-                else:
-                    total_volume_ml += amount
-                totals["kj"] += float(food["kj"]) * factor
-                totals["protein_g"] += float(food["protein_g"]) * factor
-                totals["fat_g"] += float(food["fat_g"]) * factor
-                totals["carb_g"] += float(food["carb_g"]) * factor
-                totals["fiber_g"] += float(food["fiber_g"]) * factor
-                contributions.append(food_contribution(dict(food), amount))
-            totals["composition"] = aggregate_contributions(contributions)
-        return self._finalize_totals(
-            totals,
-            total_weight_g=total_weight_g,
-            total_volume_ml=total_volume_ml,
-        )
+            return self._totals(self._validated_items(connection, items, allow_empty=True))
 
     preview_recipe = calculate_items
 
@@ -430,9 +341,7 @@ class RecipeService:
             return save_source_snapshot(
                 self.db, connection, source_type="RECIPE", source_id=recipe_id,
                 name=recipe_name, amount=event_amount, unit=event_unit,
-                nutrients=dict(kj=totals["kj"] * ratio, protein=totals["protein_g"] * ratio,
-                               fat=totals["fat_g"] * ratio, carb=totals["carb_g"] * ratio,
-                               fiber=totals["fiber_g"] * ratio),
+                energy_kj=totals["kj"] * ratio,
                 composition=totals["composition"].scaled(ratio), occurred_at=occurred_at,
                 meal_type=normalize_meal_type(meal_type), note=note,
                 replace_event_id=replace_event_id,

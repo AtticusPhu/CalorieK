@@ -138,10 +138,7 @@ class IntakeSourceDTO:
     category: str = "其它"
     detail: str = ""
     kj_reference: float | None = None
-    protein_g: float | None = None
-    fat_g: float | None = None
-    carb_g: float | None = None
-    fiber_g: float | None = None
+    composition: NutritionContribution = field(default_factory=NutritionContribution)
     allowed_units: tuple[str, ...] = ("g",)
     default_amount: float = 100.0
     favorite: bool = False
@@ -300,10 +297,6 @@ class FoodDTO:
     basis_amount: float = 100.0
     basis_unit: FoodBasisUnit = "g"
     kj: float = 0.0
-    protein_g: float = 0.0
-    fat_g: float = 0.0
-    carb_g: float = 0.0
-    fiber_g: float = 0.0
     default_serving: float = 100.0
     is_builtin: bool = False
     is_favorite: bool = False
@@ -311,12 +304,10 @@ class FoodDTO:
     data_source: str = ""
     source_version: str = ""
     active: bool = True
-    protein_g_per_100g: float | None = None
-    fiber_g_per_100g: float | None = None
-    fat_g_per_100g: float | None = None
-    carbs_g_per_100g: float | None = None
-    legacy_nutrition_available: bool = False
-    basis_nutrition: NutritionContribution = field(default_factory=NutritionContribution)
+    protein_g_per_100_basis: float | None = None
+    fiber_g_per_100_basis: float | None = None
+    fat_g_per_100_basis: float | None = None
+    carbs_g_per_100_basis: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -328,16 +319,12 @@ class FoodDraft:
     basis_amount: float
     basis_unit: FoodBasisUnit
     kj: float
-    protein_g: float
-    fat_g: float
-    carb_g: float
-    fiber_g: float
     default_serving: float
     is_favorite: bool
-    protein_g_per_100g: float | None = None
-    fiber_g_per_100g: float | None = None
-    fat_g_per_100g: float | None = None
-    carbs_g_per_100g: float | None = None
+    protein_g_per_100_basis: float | None = None
+    fiber_g_per_100_basis: float | None = None
+    fat_g_per_100_basis: float | None = None
+    carbs_g_per_100_basis: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -363,18 +350,16 @@ class RecipeItemDTO:
 class NutritionDTO:
     total_weight_g: float = 0.0
     total_volume_ml: float = 0.0
-    normalization_unit: FoodBasisUnit | None = "g"
+    normalization_unit: FoodBasisUnit | None = None
     kj: float = 0.0
-    protein_g: float = 0.0
-    fat_g: float = 0.0
-    carb_g: float = 0.0
-    fiber_g: float = 0.0
-    per_100g_kj: float = 0.0
-    per_100g_protein_g: float = 0.0
-    per_100g_fat_g: float = 0.0
-    per_100g_carb_g: float = 0.0
-    per_100g_fiber_g: float = 0.0
     composition: NutritionContribution = field(default_factory=NutritionContribution)
+
+    @property
+    def per_100_factor(self) -> float | None:
+        if self.normalization_unit is None:
+            return None
+        amount = self.total_weight_g if self.normalization_unit == "g" else self.total_volume_ml
+        return 100.0 / amount if amount > 0 else None
 
 
 @dataclass(frozen=True, slots=True)

@@ -14,8 +14,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from app.db.database import Database
-from app.db.migrations import validate_schema
+from app.db.migrations import read_schema_version, require_current_layout, validate_schema
 from app.db.writer_guard import WriterLease
 from app.timestamps import now_iso
 from app.version import APP_NAME, APP_VERSION, SCHEMA_VERSION
@@ -59,48 +58,23 @@ class BackupService:
         return datetime.now().strftime("%Y%m%d_%H%M%S_%f")
 
     @staticmethod
-    def _read_schema_version(path: Path) -> int:
+    def _require_current_layout(path: Path) -> None:
         try:
-            # sqlite3.Connection.__exit__ commits/rolls back but does not close;
-            # closing() is required so Windows does not retain a file lock.
-            with closing(sqlite3.connect(path)) as connection:
-                row = connection.execute(
-                    "SELECT MAX(version) FROM schema_version"
-                ).fetchone()
-                check = connection.execute("PRAGMA quick_check").fetchone()
-        except sqlite3.Error as exc:
-            raise BackupError(f"无法读取备份数据库：{exc}") from exc
-        if not check or check[0] != "ok":
-            raise BackupError("备份数据库未通过 SQLite 完整性校验。")
-        if not row or type(row[0]) is not int or row[0] < 1:
-            raise BackupError("备份数据库缺少有效的整数 schema_version。")
-        return row[0]
+            require_current_layout(path)
+        except (OSError, UnicodeError, sqlite3.Error, RuntimeError, ValueError) as exc:
+            raise BackupError(f"数据库版本或结构不兼容：{exc}") from exc
 
-    @classmethod
-    def _validate_database_structure(cls, path: Path) -> int:
-        """Validate the declared schema before migrating the isolated candidate."""
-
-        schema_version = cls._read_schema_version(path)
-        if schema_version not in (1, 2, SCHEMA_VERSION):
-            raise BackupError(f"schema_version 不兼容：{schema_version}")
+    @staticmethod
+    def _validate_database_structure(path: Path, *, declared_schema: int | None = None) -> None:
+        # Only used for self-contained backup snapshots and private ZIP copies.
         try:
-            with closing(sqlite3.connect(path)) as candidate:
-                validate_schema(candidate, schema_version)
+            with closing(sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True)) as candidate:
+                candidate.execute("PRAGMA trusted_schema = OFF")
+                if declared_schema is not None and read_schema_version(candidate) != declared_schema:
+                    raise BackupError("数据库 schema 与 manifest 不一致。")
+                validate_schema(candidate)
         except (OSError, UnicodeError, sqlite3.Error, RuntimeError, ValueError) as exc:
             raise BackupError(f"备份数据库结构无效：{exc}") from exc
-
-        try:
-            # A legacy backup is converted only after its declared v1/v2 structure
-            # passes validation. All migration/seed writes target this temporary
-            # candidate; a failure can never modify the live database.
-            Database(path).initialize(seed_foods=True)
-            if cls._read_schema_version(path) != SCHEMA_VERSION:
-                raise BackupError("迁移后的备份数据库不是当前 schema_version。")
-            with closing(sqlite3.connect(path)) as candidate:
-                validate_schema(candidate, SCHEMA_VERSION)
-        except (OSError, sqlite3.Error, RuntimeError, ValueError) as exc:
-            raise BackupError(f"备份数据库无法完成启动验证：{exc}") from exc
-        return schema_version
 
     @staticmethod
     def _checkpoint_for_replace(connection: sqlite3.Connection) -> None:
@@ -128,8 +102,7 @@ class BackupService:
     def create_backup(
         self, destination: str | Path | None = None, *, prefix: str = "caloriek"
     ) -> Path:
-        if not self.database_path.exists():
-            raise BackupError(f"数据库不存在：{self.database_path}")
+        self._require_current_layout(self.database_path)
         if destination is None:
             destination_dir = self.data_dir / "backups"
             destination_dir.mkdir(parents=True, exist_ok=True)
@@ -146,16 +119,15 @@ class BackupService:
         with tempfile.TemporaryDirectory(dir=self.data_dir) as temporary:
             snapshot = Path(temporary) / "caloriek.sqlite3"
             try:
-                with closing(sqlite3.connect(self.database_path)) as source:
+                with closing(sqlite3.connect(self.database_path.as_uri() + "?mode=ro", uri=True)) as source:
                     with closing(sqlite3.connect(snapshot)) as target:
                         source.backup(target)
-                # Read the version from the snapshot rather than from the live
-                # database.  The manifest therefore describes the exact bytes in
-                # the archive even if another writer commits during the backup.
+                # Validate the same snapshot that will be put in the archive.
+                self._validate_database_structure(snapshot)
                 manifest = BackupManifest(
                     app_name=APP_NAME,
                     app_version=APP_VERSION,
-                    schema_version=self._read_schema_version(snapshot),
+                    schema_version=SCHEMA_VERSION,
                     created_at=self._timestamp(),
                 )
                 config = {
@@ -258,11 +230,13 @@ class BackupService:
         manifest = self.inspect_backup(source_zip)
         if manifest.app_name != APP_NAME:
             raise BackupError("该备份不属于 CalorieK。")
-        if manifest.schema_version not in (1, 2, SCHEMA_VERSION):
+        if manifest.schema_version != SCHEMA_VERSION:
+            guidance = " Schema 3 备份请先使用 CAL-102 离线转换工具。" if manifest.schema_version == 3 else ""
             raise BackupError(
                 f"schema_version 不兼容：备份为 {manifest.schema_version}，"
-                f"程序要求 {SCHEMA_VERSION}。"
+                f"程序要求 {SCHEMA_VERSION}。{guidance}"
             )
+        self._require_current_layout(self.database_path)
         with tempfile.TemporaryDirectory(dir=self.data_dir) as temporary:
             temporary_dir = Path(temporary)
             candidate = temporary_dir / "candidate.sqlite3"
@@ -274,10 +248,7 @@ class BackupService:
                     with archive.open(manifest.database_file, "r") as source:
                         with candidate.open("wb") as target:
                             shutil.copyfileobj(source, target)
-                actual_schema = self._read_schema_version(candidate)
-                if actual_schema != manifest.schema_version:
-                    raise BackupError("数据库 schema 与 manifest 不一致。")
-                self._validate_database_structure(candidate)
+                self._validate_database_structure(candidate, declared_schema=manifest.schema_version)
 
                 # WAL is a persistent database-header setting. Enable it on the
                 # isolated candidate so every fallible SQLite operation finishes
@@ -330,8 +301,7 @@ class BackupService:
         return safety_backup
 
     def export_json(self, destination: str | Path) -> Path:
-        if not self.database_path.exists():
-            raise BackupError(f"数据库不存在：{self.database_path}")
+        self._require_current_layout(self.database_path)
         destination_path = Path(destination).expanduser().resolve()
         if destination_path.suffix.lower() != ".json":
             destination_path = destination_path.with_suffix(".json")
@@ -356,13 +326,13 @@ class BackupService:
                 check = connection.execute("PRAGMA quick_check").fetchone()
                 if not check or check[0] != "ok":
                     raise BackupError("数据库未通过 SQLite 完整性校验。")
-                version = connection.execute("SELECT MAX(version) FROM schema_version").fetchone()
-                if not version or type(version[0]) is not int or version[0] < 1:
-                    raise BackupError("数据库缺少有效的整数 schema_version。")
-                payload["schema_version"] = version[0]
+                version = read_schema_version(connection)
+                if version != SCHEMA_VERSION:
+                    raise BackupError(f"不能导出不兼容的数据库 schema {version}。")
+                payload["schema_version"] = version
                 tables = connection.execute(
                     "SELECT name FROM sqlite_master "
-                    "WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+                    "WHERE type='table' AND name NOT GLOB 'sqlite_*' ORDER BY name"
                 ).fetchall()
                 for table_row in tables:
                     table = str(table_row["name"])
@@ -376,11 +346,11 @@ class BackupService:
             os.close(descriptor)
             staged_export = Path(staged_name)
             staged_export.write_text(
-                json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
+                json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8"
             )
             os.replace(staged_export, destination_path)
             staged_export = None
-        except (OSError, sqlite3.Error, TypeError, ValueError) as exc:
+        except (OSError, sqlite3.Error, TypeError, ValueError, RuntimeError) as exc:
             raise BackupError(f"导出失败：{exc}") from exc
         finally:
             if staged_export is not None:

@@ -7,15 +7,8 @@ from datetime import date
 from math import fsum, isfinite
 from typing import Iterable, Mapping, Any
 
-from app.timestamps import parse_datetime
-
-
 NUTRIENT_NAMES = ("protein_g", "fiber_g", "fat_g", "carbs_g")
-FOOD_NUTRIENT_FIELDS = tuple(f"{name}_per_100g" for name in NUTRIENT_NAMES)
-LEGACY_FOOD_FIELDS = ("protein_g", "fiber_g", "fat_g", "carb_g")
-LEGACY_SNAPSHOT_FIELDS = ("protein_snapshot", "fiber_snapshot", "fat_snapshot", "carb_snapshot")
-# Read-only provenance projection, not a schema column or historical backfill.
-FOOD_PROVENANCE_SQL = "(SELECT applied_at FROM schema_version WHERE version = 3) AS v3_applied_at"
+FOOD_NUTRIENT_FIELDS = tuple(f"{name}_per_100_basis" for name in NUTRIENT_NAMES)
 INCOMPLETE_NUTRITION_TEXT = "部分记录无营养数据"
 
 
@@ -53,6 +46,10 @@ class NutritionContribution:
     values: NutrientValues = field(default_factory=NutrientValues)
     complete: bool = False
 
+    @classmethod
+    def from_values(cls, values: NutrientValues) -> NutritionContribution:
+        return cls(values, all(value is not None for value in values.as_tuple()))
+
     def scaled(self, factor: float) -> NutritionContribution:
         return NutritionContribution(self.values.scaled(factor), self.complete)
 
@@ -60,47 +57,15 @@ class NutritionContribution:
         return (*self.values.as_tuple(), int(self.complete))
 
 
-def legacy_food_available(food: Mapping[str, Any]) -> bool:
-    if food.get("is_builtin") and food.get("builtin_key"):
-        return True
-    try:
-        created = parse_datetime(str(food.get("created_at")))
-        applied = parse_datetime(str(food.get("v3_applied_at")))
-        # Mixed clock domains and equal (second-resolution) timestamps cannot
-        # prove pre-migration origin. Do not guess that DEFAULT 0 is known.
-        return created < applied
-    except (ValueError, TypeError):
-        return False
-
-
 def food_contribution(food: Mapping[str, Any], consumed_base_amount: float) -> NutritionContribution:
-    if not isfinite(consumed_base_amount) or consumed_base_amount < 0:
-        raise ValueError("consumed amount must be finite and non-negative")
-    legacy = legacy_food_available(food)
-    values = []
-    for current, old in zip(FOOD_NUTRIENT_FIELDS, LEGACY_FOOD_FIELDS, strict=True):
-        value = optional_nutrient(food.get(current))
-        if value is not None:
-            # Explicit mass metadata cannot be applied to volume without density.
-            value = value * (consumed_base_amount / 100.0) if food["basis_unit"] == "g" else None
-        elif legacy:
-            value = optional_nutrient(food.get(old))
-            if value is not None:
-                value *= consumed_base_amount / float(food["basis_amount"])
-        values.append(value)
-    return NutritionContribution(NutrientValues(*values), all(value is not None for value in values))
+    """Scale the catalogue's per-100 reference in its own g or ml dimension."""
+    values = NutrientValues(*(food[name] for name in FOOD_NUTRIENT_FIELDS))
+    return NutritionContribution.from_values(values.scaled(consumed_base_amount / 100.0))
 
 
 def intake_contribution(event: Mapping[str, Any]) -> NutritionContribution:
-    legacy = event.get("nutrition_complete") is None
-    values = []
-    for current, old in zip(NUTRIENT_NAMES, LEGACY_SNAPSHOT_FIELDS, strict=True):
-        value = event.get(current)
-        if value is None and legacy:
-            value = event.get(old)
-        values.append(optional_nutrient(value))
-    complete = (legacy or event.get("nutrition_complete") == 1) and all(value is not None for value in values)
-    return NutritionContribution(NutrientValues(*values), complete)
+    values = NutrientValues(*(event[name] for name in NUTRIENT_NAMES))
+    return NutritionContribution(values, event["nutrition_complete"] == 1)
 
 
 def aggregate_contributions(items: Iterable[NutritionContribution]) -> NutritionContribution:

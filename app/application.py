@@ -8,22 +8,22 @@ from math import isfinite
 import os
 from pathlib import Path
 import sqlite3
+from stat import S_ISREG
+from tempfile import TemporaryDirectory
 from typing import Any, Sequence
 
 from app.color_modes import candle_palette, treemap_palette
 from app.db.database import Database
 from app.db.writer_guard import WriterLease
 from app.energy_units import DEFAULT_KJ_PER_KG, EnergyUnit, format_energy, kcal_to_kj, normalize_energy_unit
-from app.nutrition import (
-    DailyNutrition, NutritionContribution, aggregate_contributions, food_contribution, legacy_food_available,
-)
+from app.nutrition import DailyNutrition, food_contribution
 from app.paths import database_path, ensure_data_dir, save_data_dir_preference
 from app.profile_revisions import ProfilePeriod, RevisionChange, RevisionPreview
 from app.services.backup_service import BackupService
 from app.services.daily_metrics_service import DailyMetricsService
 from app.services.exercise_service import ExerciseService
 from app.services.fact_dates import cached_calculation_horizon, validate_fact_change
-from app.services.food_service import FoodService
+from app.services.food_service import FoodService, food_energy_kj
 from app.services.historical_query_service import HistoricalQueryService
 from app.services.nutrition_service import NutritionService
 from app.services.profile_service import ProfileService
@@ -76,14 +76,58 @@ DEFAULT_EXERCISES: tuple[tuple[str, float, float], ...] = (
 )
 
 
+def _discard_published_copy(path: Path, published: os.stat_result) -> None:
+    """Remove only the file published by this relocation, with its lease held."""
+
+    if os.name != "nt":
+        current = path.lstat()
+        if S_ISREG(current.st_mode) and os.path.samestat(current, published):
+            path.unlink()
+        return
+
+    # On Windows, deny sharing and delete by the verified handle, not a
+    # second lookup of the path which another process might have replaced.
+    import ctypes
+    from ctypes import wintypes
+    import msvcrt
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateFileW.argtypes = (
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+        wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+    )
+    kernel.CreateFileW.restype = wintypes.HANDLE
+    kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+    kernel.CloseHandle.restype = wintypes.BOOL
+    kernel.SetFileInformationByHandle.argtypes = (
+        wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD,
+    )
+    kernel.SetFileInformationByHandle.restype = wintypes.BOOL
+    # DELETE | FILE_READ_ATTRIBUTES, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT.
+    handle = kernel.CreateFileW(str(path), 0x00010080, 0, None, 3, 0x00200000, None)
+    if not handle or handle == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+    except BaseException:
+        kernel.CloseHandle(handle)
+        raise
+    try:
+        current = os.fstat(fd)
+        if S_ISREG(current.st_mode) and os.path.samestat(current, published):
+            delete_file = ctypes.c_ubyte(1)  # FILE_DISPOSITION_INFO.DeleteFile
+            if not kernel.SetFileInformationByHandle(handle, 4, ctypes.byref(delete_file), ctypes.sizeof(delete_file)):
+                raise ctypes.WinError(ctypes.get_last_error())
+    finally:
+        os.close(fd)
+
+
 class ApplicationContext:
     """Concrete implementation of the presentation-layer ``UIContext``."""
 
     def __init__(self, data_dir: str | Path | None = None) -> None:
         try:
             self._bind_data_dir(ensure_data_dir(data_dir))
-            if self.database.initial_schema_version in (0, 1):
-                self._seed_exercise_shortcuts()
         except BaseException:
             # Do not let an initialization exception's retained traceback keep
             # a failed startup's writer lease alive indefinitely.
@@ -94,11 +138,9 @@ class ApplicationContext:
     def _bind_data_dir(self, data_dir: str | Path) -> None:
         self.data_dir = ensure_data_dir(data_dir)
         self.database = Database(database_path(self.data_dir))
-        self.database.initialize()
+        created = self.database.initialize()
         self.profile = ProfileService(self.database)
         self.foods = FoodService(self.database)
-        if self.database.initial_schema_version in (0, 1):
-            self.foods.ensure_default_servings()
         self.recipes = RecipeService(self.database)
         self.nutrition = NutritionService(self.database)
         self.exercises = ExerciseService(self.database)
@@ -107,6 +149,8 @@ class ApplicationContext:
         self._pending_recalculation_through: date | None = None
         self.treemap = TreemapDataService(self.database)
         self.backups = BackupService(self.database.path)
+        if created:
+            self._seed_exercise_shortcuts()
 
     def _seed_exercise_shortcuts(self) -> None:
         if self.exercises.list_exercise_types(include_inactive=True):
@@ -179,10 +223,6 @@ class ApplicationContext:
             basis_amount=float(row["basis_amount"]),
             basis_unit=str(row["basis_unit"]),  # type: ignore[arg-type]
             kj=float(row["kj"]),
-            protein_g=float(row["protein_g"]),
-            fat_g=float(row["fat_g"]),
-            carb_g=float(row["carb_g"]),
-            fiber_g=float(row["fiber_g"]),
             default_serving=float(row.get("default_serving") or row["basis_amount"]),
             is_builtin=bool(row["is_builtin"]),
             is_favorite=bool(row["is_favorite"]),
@@ -190,18 +230,14 @@ class ApplicationContext:
             data_source=str(row.get("data_source") or ""),
             source_version=str(row.get("source_version") or ""),
             active=bool(row["active"]),
-            protein_g_per_100g=row["protein_g_per_100g"],
-            fiber_g_per_100g=row["fiber_g_per_100g"],
-            fat_g_per_100g=row["fat_g_per_100g"],
-            carbs_g_per_100g=row["carbs_g_per_100g"],
-            legacy_nutrition_available=legacy_food_available(row),
-            basis_nutrition=food_contribution(row, float(row["basis_amount"])),
+            protein_g_per_100_basis=row["protein_g_per_100_basis"],
+            fiber_g_per_100_basis=row["fiber_g_per_100_basis"],
+            fat_g_per_100_basis=row["fat_g_per_100_basis"],
+            carbs_g_per_100_basis=row["carbs_g_per_100_basis"],
         )
 
     def _intake_source_from_food(self, row: dict) -> IntakeSourceDTO:
         amount = float(row.get("default_serving") or row["basis_amount"])
-        factor = amount / float(row["basis_amount"])
-        composition = food_contribution(row, amount).values
         servings = tuple(
             FoodServingDTO(
                 serving_id=int(serving["id"]),
@@ -219,11 +255,8 @@ class ApplicationContext:
             name=str(row["name"]),
             category=str(row["category"]),
             detail=f"每 {row['basis_amount']:.2f}{row['basis_unit']} · {format_energy(row['kj'], self.get_energy_display_unit())}",
-            kj_reference=float(row["kj"]) * factor,
-            protein_g=composition.protein_g,
-            fat_g=composition.fat_g,
-            carb_g=composition.carbs_g,
-            fiber_g=composition.fiber_g,
+            kj_reference=food_energy_kj(row, amount),
+            composition=food_contribution(row, amount),
             allowed_units=(str(row["basis_unit"]),),
             default_amount=amount,
             favorite=bool(row["is_favorite"]),
@@ -245,21 +278,16 @@ class ApplicationContext:
                 f"{nutrition['total_volume_ml']:.2f} ml"
             )
             allowed_units = ("ratio_percent",)
-        has_reference = normalization_unit in {"g", "ml"}
-        composition = nutrition["composition"].scaled(
-            100.0 / nutrition["total_amount"] if has_reference else 1.0
-        ).values
+        reference_factor = self._nutrition_dto(nutrition).per_100_factor
         return IntakeSourceDTO(
             source_type="recipe",
             source_id=int(row["id"]),
             name=str(row["name"]),
             category="我的食谱",
             detail=f"{amount_detail} · 合计 {format_energy(nutrition['kj'], self.get_energy_display_unit())}",
-            kj_reference=(float(nutrition["per_100g_kj"]) if has_reference else None),
-            protein_g=composition.protein_g,
-            fat_g=composition.fat_g,
-            carb_g=composition.carbs_g,
-            fiber_g=composition.fiber_g,
+            kj_reference=nutrition["kj"] * reference_factor if reference_factor is not None else None,
+            composition=nutrition["composition"].scaled(reference_factor) if reference_factor is not None
+            else nutrition["composition"],
             allowed_units=allowed_units,
             default_amount=100.0,
             favorite=bool(row["is_favorite"]),
@@ -598,16 +626,12 @@ class ApplicationContext:
             basis_amount=food.basis_amount,
             basis_unit=food.basis_unit,
             kj=food.kj,
-            protein_g=food.protein_g,
-            fat_g=food.fat_g,
-            carb_g=food.carb_g,
-            fiber_g=food.fiber_g,
             default_serving=food.default_serving,
             is_favorite=food.is_favorite,
-            protein_g_per_100g=food.protein_g_per_100g,
-            fiber_g_per_100g=food.fiber_g_per_100g,
-            fat_g_per_100g=food.fat_g_per_100g,
-            carbs_g_per_100g=food.carbs_g_per_100g,
+            protein_g_per_100_basis=food.protein_g_per_100_basis,
+            fiber_g_per_100_basis=food.fiber_g_per_100_basis,
+            fat_g_per_100_basis=food.fat_g_per_100_basis,
+            carbs_g_per_100_basis=food.carbs_g_per_100_basis,
         )
         if food.food_id is None:
             food_id = self.foods.create_food(**values)
@@ -650,20 +674,11 @@ class ApplicationContext:
     @staticmethod
     def _nutrition_dto(values: dict[str, Any]) -> NutritionDTO:
         return NutritionDTO(
-            total_weight_g=float(values.get("total_weight_g", values.get("total_amount", 0))),
-            total_volume_ml=float(values.get("total_volume_ml", 0)),
-            normalization_unit=values.get("normalization_unit", "g"),  # type: ignore[arg-type]
-            kj=float(values.get("kj", 0)),
-            protein_g=float(values.get("protein_g", 0)),
-            fat_g=float(values.get("fat_g", 0)),
-            carb_g=float(values.get("carb_g", 0)),
-            fiber_g=float(values.get("fiber_g", 0)),
-            per_100g_kj=float(values.get("per_100g_kj", 0)),
-            per_100g_protein_g=float(values.get("per_100g_protein_g", 0)),
-            per_100g_fat_g=float(values.get("per_100g_fat_g", 0)),
-            per_100g_carb_g=float(values.get("per_100g_carb_g", 0)),
-            per_100g_fiber_g=float(values.get("per_100g_fiber_g", 0)),
-            composition=values.get("composition", NutritionContribution()),
+            total_weight_g=values["total_weight_g"],
+            total_volume_ml=values["total_volume_ml"],
+            normalization_unit=values["normalization_unit"],
+            kj=values["kj"],
+            composition=values["composition"],
         )
 
     def list_recipes(
@@ -694,58 +709,7 @@ class ApplicationContext:
         return self._recipe_detail(recipe_id)
 
     def preview_recipe(self, items: Sequence[RecipeItemDTO]) -> NutritionDTO:
-        totals: dict[str, Any] = {
-            "total_weight_g": 0.0,
-            "total_volume_ml": 0.0,
-            "kj": 0.0,
-            "protein_g": 0.0,
-            "fat_g": 0.0,
-            "carb_g": 0.0,
-            "fiber_g": 0.0,
-        }
-        contributions = []
-        for item in items:
-            food = self.foods.get_food(item.food_id, include_inactive=False)
-            if food is None:
-                raise LookupError(f"food {item.food_id} does not exist")
-            unit = str(food["basis_unit"])
-            if item.unit != unit:
-                raise ValueError(
-                    f"food {item.food_id} is measured in {unit}, not {item.unit}"
-                )
-            nutrition = self.foods.calculate_nutrition(item.food_id, item.amount_g, unit=unit)
-            if unit == "g":
-                totals["total_weight_g"] += item.amount_g
-            else:
-                totals["total_volume_ml"] += item.amount_g
-            totals["kj"] += nutrition["kj"]
-            totals["protein_g"] += nutrition["protein"]
-            totals["fat_g"] += nutrition["fat"]
-            totals["carb_g"] += nutrition["carb"]
-            totals["fiber_g"] += nutrition["fiber"]
-            contributions.append(food_contribution(food, item.amount_g))
-        has_weight = totals["total_weight_g"] > 0
-        has_volume = totals["total_volume_ml"] > 0
-        if has_weight and not has_volume:
-            normalization_amount = totals["total_weight_g"]
-            totals["normalization_unit"] = "g"
-        elif has_volume and not has_weight:
-            normalization_amount = totals["total_volume_ml"]
-            totals["normalization_unit"] = "ml"
-        else:
-            normalization_amount = 0.0
-            totals["normalization_unit"] = None
-        if normalization_amount > 0:
-            totals.update(
-                {
-                    "per_100g_kj": totals["kj"] * 100 / normalization_amount,
-                    "per_100g_protein_g": totals["protein_g"] * 100 / normalization_amount,
-                    "per_100g_fat_g": totals["fat_g"] * 100 / normalization_amount,
-                    "per_100g_carb_g": totals["carb_g"] * 100 / normalization_amount,
-                    "per_100g_fiber_g": totals["fiber_g"] * 100 / normalization_amount,
-                }
-            )
-        totals["composition"] = aggregate_contributions(contributions)
+        totals = self.recipes.calculate_items((item.food_id, item.amount_g, item.unit) for item in items)
         return self._nutrition_dto(totals)
 
     def save_recipe(self, recipe: RecipeDraft) -> RecipeDetailDTO:
@@ -905,56 +869,65 @@ class ApplicationContext:
         users should use the explicit restore workflow for that operation.
         """
 
-        destination.mkdir(parents=True, exist_ok=True)
         target = destination / self.database.path.name
-        if target.exists():
-            raise ValueError(
-                "目标数据目录已经包含 caloriek.sqlite3；为避免覆盖数据，请选择空目录，"
-                "或使用“从备份恢复”。"
-            )
+
+        sidecars = ("-wal", "-shm", "-journal")
+        occupied = "目标目录包含数据库或 SQLite 侧文件；不会覆盖。旧数据库请先使用离线转换工具。"
+
+        def require_absent(base: Path, suffixes: tuple[str, ...], message: str) -> None:
+            for suffix in suffixes:
+                try:
+                    Path(f"{base}{suffix}").lstat()
+                except FileNotFoundError:
+                    continue
+                raise ValueError(message)
+
+        require_absent(target, ("", *sidecars), occupied)
         self.backups.create_backup(prefix="before_data_directory_change")
-        stage = destination / ".caloriek-move.sqlite3"
+        destination.mkdir(parents=True, exist_ok=True)
         prepared = None
+        published_identity = None
         try:
-            stage.unlink(missing_ok=True)
-            # sqlite3.Connection.__exit__ only commits or rolls back; it does not
-            # close the handle.  Explicit closing is required before manipulating
-            # WAL/SHM files on Windows.
-            with closing(sqlite3.connect(self.database.path)) as source:
-                with closing(sqlite3.connect(stage)) as copied:
-                    source.backup(copied)
-            staged_database = Database(stage)
-            staged_database.initialize(seed_foods=False)
-            self._apply_settings(staged_database, settings)
-            staged_daily = DailyMetricsService(staged_database)
-            staged_daily.ensure_calculated(date.today())
-            with closing(sqlite3.connect(stage)) as staged_connection:
-                staged_connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-            for suffix in ("-wal", "-shm"):
-                Path(f"{stage}{suffix}").unlink(missing_ok=True)
-            os.replace(stage, target)
-            # Prepare every destination service before publishing the preference.
-            # A bind/initialization failure must leave the live context untouched.
+            with TemporaryDirectory(prefix=".caloriek-move-", dir=destination) as temporary:
+                stage = Path(temporary) / target.name
+                # The backup API copies a consistent current-schema snapshot.
+                with closing(sqlite3.connect(self.database.path.as_uri() + "?mode=ro", uri=True)) as source:
+                    with closing(sqlite3.connect(stage)) as copied:
+                        source.backup(copied)
+                with closing(Database(stage)) as staged_database:
+                    staged_database.initialize(seed_foods=False)
+                    self._apply_settings(staged_database, settings)
+                    DailyMetricsService(staged_database).ensure_calculated(date.today())
+                    with staged_database.connection() as connection:
+                        checkpoint = connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+                        if not checkpoint or tuple(checkpoint) != (0, 0, 0):
+                            raise RuntimeError("数据目录切换的暂存副本未完成 WAL checkpoint。")
+                # Move only a standalone main file, retaining its WAL mode.
+                require_absent(stage, sidecars, "数据目录切换的暂存副本仍有 SQLite 侧文件。")
+                staged_file = stage.stat()
+                if not staged_file.st_ino:
+                    raise RuntimeError("无法确认数据目录切换的暂存文件身份。")
+                require_absent(target, ("", *sidecars), occupied)
+                # Do not clobber a file added after preflight.
+                if os.name == "nt":
+                    stage.rename(target)
+                else:
+                    os.link(stage, target)
+                published_identity = staged_file
             prepared = ApplicationContext(destination)
-            prepared._seed_exercise_shortcuts()
             save_data_dir_preference(destination)
-        except BaseException:
+        except BaseException as failure:
             if prepared is not None:
                 prepared.database.close()
-            # Cleanup must never hide the original relocation error (for example,
-            # a transient antivirus/file-indexer lock on Windows).
-            for artifact in (
-                stage,
-                Path(f"{stage}-wal"),
-                Path(f"{stage}-shm"),
-                target,
-                Path(f"{target}-wal"),
-                Path(f"{target}-shm"),
-            ):
+            if published_identity is not None:
                 try:
-                    artifact.unlink(missing_ok=True)
-                except OSError:
+                    _discard_published_copy(target, published_identity)
+                except FileNotFoundError:
                     pass
+                except OSError as cleanup_error:
+                    raise RuntimeError(
+                        f"数据目录切换失败：{failure}；无法安全移除本次发布的目标：{cleanup_error}"
+                    ) from failure
             raise
         # No filesystem or database work remains after preference publication.
         self.__dict__.update(prepared.__dict__)

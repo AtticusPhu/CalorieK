@@ -81,12 +81,8 @@ class _NutritionSummary(QFrame):
             (
                 ("weight", "总重量"),
                 ("energy", "总能量"),
-                ("protein", "旧蛋白质（原基准）"),
-                ("fat", "旧脂肪（原基准）"),
-                ("carb", "旧碳水（原基准）"),
-                ("fiber", "旧膳食纤维（原基准）"),
-                ("per100", "每 100g 能量"),
-                ("per100_macros", "旧宏量 / 100g"),
+                ("per100", "每 100 单位能量"),
+                ("per100_macros", "每 100 单位营养"),
             )
         ):
             caption_label = QLabel(caption)
@@ -108,12 +104,12 @@ class _NutritionSummary(QFrame):
             label.setAccessibleName(f"配方{caption}合计")
             self.composition_labels[name] = label
             cell = QVBoxLayout()
-            cell.addWidget(QLabel(f"{caption}合计（每日营养）"))
+            cell.addWidget(QLabel(f"{caption}合计"))
             cell.addWidget(label)
-            grid.addLayout(cell, 2, column)
+            grid.addLayout(cell, 1, column)
         self.composition_status = QLabel("")
         self.composition_status.setWordWrap(True)
-        grid.addWidget(self.composition_status, 3, 0, 1, 4)
+        grid.addWidget(self.composition_status, 2, 0, 1, 4)
 
     def set_display_unit(self, unit: EnergyUnit) -> None:
         self._energy_unit = normalize_energy_unit(unit)
@@ -144,35 +140,30 @@ class _NutritionSummary(QFrame):
             )
         )
         self._labels["energy"].setText(format_energy(nutrition.kj, self._energy_unit))
-        self._labels["protein"].setText(f"{nutrition.protein_g:.2f} g")
-        self._labels["fat"].setText(f"{nutrition.fat_g:.2f} g")
-        self._labels["carb"].setText(f"{nutrition.carb_g:.2f} g")
-        self._labels["fiber"].setText(f"{nutrition.fiber_g:.2f} g")
         for name, label in self.composition_labels.items():
             label.setText(format_nutrient(getattr(nutrition.composition.values, name)))
         self.composition_status.setText(
             "配方营养数据完整；摄入时按用量保存快照。"
             if nutrition.composition.complete else
-            "部分原料无营养数据；仅显示已知部分合计，不是完整总量（ml 无密度无法换算）。"
+            "部分原料缺少营养数据；仅显示已知小计。"
         )
-        if nutrition.normalization_unit is None:
+        factor = nutrition.per_100_factor
+        if factor is None:
             self._captions["per100"].setText("每 100 单位能量")
-            self._captions["per100_macros"].setText("旧宏量 / 100 单位")
-            self._labels["per100"].setText("不适用于 g/ml 混合食谱")
-            self._labels["per100_macros"].setText("请按整份比例记录摄入")
+            self._captions["per100_macros"].setText("每 100 单位营养")
+            mixed = nutrition.total_weight_g > 0 and nutrition.total_volume_ml > 0
+            self._labels["per100"].setText("不适用于 g/ml 混合食谱" if mixed else "--")
+            self._labels["per100_macros"].setText("请按整份比例记录摄入" if mixed else "--")
         else:
             basis = nutrition.normalization_unit
             self._captions["per100"].setText(f"每 100{basis} 能量")
-            self._captions["per100_macros"].setText(f"旧宏量 / 100{basis}")
-            self._labels["per100"].setText(
-                format_energy(nutrition.per_100g_kj, self._energy_unit)
-            )
-            self._labels["per100_macros"].setText(
-                f"蛋白 {nutrition.per_100g_protein_g:.2f} · "
-                f"脂肪 {nutrition.per_100g_fat_g:.2f} · "
-                f"碳水 {nutrition.per_100g_carb_g:.2f} · "
-                f"纤维 {nutrition.per_100g_fiber_g:.2f} g"
-            )
+            self._captions["per100_macros"].setText(f"营养 / 100{basis}")
+            self._labels["per100"].setText(format_energy(nutrition.kj * factor, self._energy_unit))
+            values = nutrition.composition.scaled(factor).values
+            self._labels["per100_macros"].setText(" · ".join(
+                f"{caption} {format_nutrient(getattr(values, name))}"
+                for name, caption in zip(NUTRIENT_NAMES, NUTRIENT_CAPTIONS, strict=True)
+            ))
         amount_text = _amount_summary(
             nutrition.total_weight_g,
             nutrition.total_volume_ml,

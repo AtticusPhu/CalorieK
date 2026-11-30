@@ -1,23 +1,19 @@
-"""Public schema and migration helpers for the persistence layer."""
+"""Shared helpers for the current SQLite layout."""
 
 from .schema import (
-    ENERGY_COLUMN_MIGRATIONS,
-    NUTRITION_COLUMN_MIGRATIONS,
+    current_schema_sql,
     execute_schema,
-    migrate_v1_to_v2,
-    migrate_v2_to_v3,
+    read_schema_version,
+    require_current_layout,
     schema_signature,
-    schema_sql_for_version,
     validate_schema,
 )
 
 __all__ = [
-    "ENERGY_COLUMN_MIGRATIONS",
-    "NUTRITION_COLUMN_MIGRATIONS",
+    "current_schema_sql",
     "execute_schema",
-    "migrate_v1_to_v2",
-    "migrate_v2_to_v3",
+    "read_schema_version",
+    "require_current_layout",
     "schema_signature",
-    "schema_sql_for_version",
     "validate_schema",
 ]

@@ -5,7 +5,7 @@ from __future__ import annotations
 from app.energy_units import format_energy
 from .numeric_input import EnergySpinBox, PreciseDoubleSpinBox
 from .nutrition import NUTRIENT_CAPTIONS, OptionalNutrientEditor
-from app.nutrition import NUTRIENT_NAMES, NutrientValues
+from app.nutrition import NUTRIENT_NAMES, NutrientValues, format_nutrient
 
 from typing import cast
 
@@ -364,15 +364,13 @@ class FoodDialog(QDialog):
         nutrition = []
         if selected.kj_reference is not None:
             nutrition.append(format_energy(selected.kj_reference, self._energy_unit))
-        for label, value in (
-            ("蛋白", selected.protein_g),
-            ("脂肪", selected.fat_g),
-            ("碳水", selected.carb_g),
-            ("纤维", selected.fiber_g),
-        ):
-            if value is not None:
-                nutrition.append(f"{label} {value:.2f} g")
-        self.nutrition_label.setText("  ·  ".join(nutrition) if nutrition else selected.detail or "由服务计算")
+        nutrition.extend(
+            f"{caption} {format_nutrient(getattr(selected.composition.values, name))}"
+            for name, caption in zip(NUTRIENT_NAMES, NUTRIENT_CAPTIONS, strict=True)
+        )
+        if not selected.composition.complete:
+            nutrition.append("营养不完整")
+        self.nutrition_label.setText("  ·  ".join(nutrition))
 
         self.unit_combo.blockSignals(True)
         self.unit_combo.clear()

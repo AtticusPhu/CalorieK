@@ -6,11 +6,11 @@ import math
 from datetime import date, datetime
 from typing import Any
 
-from app.db.database import Database, normalize_datetime, now_iso, row_to_dict
+from app.db.database import Database, now_iso, row_to_dict
 from app.intake_edits import CustomIntakeEdit, IntakeSnapshotEdit
 from app.nutrition import (
-    FOOD_NUTRIENT_FIELDS, FOOD_PROVENANCE_SQL, NutrientValues, NutritionContribution, food_contribution, optional_nutrient,
-    NUTRIENT_NAMES, LEGACY_SNAPSHOT_FIELDS, intake_contribution,
+    FOOD_NUTRIENT_FIELDS, NUTRIENT_NAMES, NutrientValues, NutritionContribution,
+    food_contribution, intake_contribution, optional_nutrient,
 )
 from app.services.fact_dates import set_fact_active, validate_fact_change
 from app.services.intake_snapshot import save_source_snapshot
@@ -26,6 +26,10 @@ def _finite_number(value: float, label: str, *, positive: bool = False) -> float
         condition = "positive" if positive else "non-negative"
         raise ValueError(f"{label} must be a finite {condition} number")
     return normalized
+
+
+def food_energy_kj(food: dict[str, Any], base_amount: float) -> float:
+    return _finite_number(float(food["kj"]) * (base_amount / float(food["basis_amount"])), "kj")
 
 
 def normalize_meal_type(value: str | None) -> str:
@@ -50,26 +54,6 @@ class FoodService:
     def __init__(self, database: Database) -> None:
         self.db = database
 
-    def ensure_default_servings(self) -> int:
-        """Backfill named servings for databases created before the UI exposed them."""
-
-        timestamp = now_iso()
-        with self.db.transaction() as connection:
-            before = connection.total_changes
-            connection.execute(
-                """
-                INSERT OR IGNORE INTO food_servings(
-                    food_id, name, serving_amount, serving_unit, base_amount,
-                    created_at, updated_at, active
-                )
-                SELECT id, '默认份', 1, 'serving', default_serving, ?, ?, 1
-                FROM foods
-                WHERE default_serving IS NOT NULL
-                """,
-                (timestamp, timestamp),
-            )
-            return connection.total_changes - before
-
     def create_food(
         self,
         *,
@@ -77,20 +61,16 @@ class FoodService:
         category: str,
         basis_unit: str,
         kj: float,
-        protein_g: float = 0,
-        fat_g: float = 0,
-        carb_g: float = 0,
-        fiber_g: float = 0,
         basis_amount: float = 100,
         brand: str | None = None,
         default_serving: float | None = None,
         is_favorite: bool = False,
         data_source: str = "user",
         source_version: str = "user-v1",
-        protein_g_per_100g: float | None = None,
-        fiber_g_per_100g: float | None = None,
-        fat_g_per_100g: float | None = None,
-        carbs_g_per_100g: float | None = None,
+        protein_g_per_100_basis: float | None = None,
+        fiber_g_per_100_basis: float | None = None,
+        fat_g_per_100_basis: float | None = None,
+        carbs_g_per_100_basis: float | None = None,
     ) -> int:
         name_value = name.strip()
         category_value = category.strip()
@@ -100,31 +80,24 @@ class FoodService:
         if unit_value not in {"g", "ml"}:
             raise ValueError("basis_unit must be 'g' or 'ml'")
         basis_value = _finite_number(basis_amount, "basis_amount", positive=True)
-        nutrients = tuple(
-            _finite_number(value, label)
-            for value, label in zip(
-                (kj, protein_g, fat_g, carb_g, fiber_g),
-                ("kj", "protein_g", "fat_g", "carb_g", "fiber_g"),
-                strict=True,
-            )
-        )
+        kj_value = _finite_number(kj, "kj")
         serving_value = (
             _finite_number(default_serving, "default_serving", positive=True)
             if default_serving is not None
             else basis_value
         )
-        composition = NutrientValues(protein_g_per_100g, fiber_g_per_100g, fat_g_per_100g, carbs_g_per_100g)
+        composition = NutrientValues(protein_g_per_100_basis, fiber_g_per_100_basis, fat_g_per_100_basis, carbs_g_per_100_basis)
         timestamp = now_iso()
         with self.db.transaction() as connection:
             cursor = connection.execute(
                 """
                 INSERT INTO foods(
                     builtin_key, name, category, brand, basis_amount, basis_unit,
-                    kj, protein_g, fat_g, carb_g, fiber_g, default_serving,
+                    kj, default_serving,
                     is_builtin, is_favorite, user_modified, data_source,
                     source_version, created_at, updated_at, active,
-                    protein_g_per_100g, fiber_g_per_100g, fat_g_per_100g, carbs_g_per_100g
-                ) VALUES (NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 1, ?, ?, ?, ?, 1, ?, ?, ?, ?)
+                    protein_g_per_100_basis, fiber_g_per_100_basis, fat_g_per_100_basis, carbs_g_per_100_basis
+                ) VALUES (NULL, ?, ?, ?, ?, ?, ?, ?, 0, ?, 1, ?, ?, ?, ?, 1, ?, ?, ?, ?)
                 """,
                 (
                     name_value,
@@ -132,7 +105,7 @@ class FoodService:
                     brand.strip() if brand else None,
                     basis_value,
                     unit_value,
-                    *nutrients,
+                    kj_value,
                     serving_value,
                     int(is_favorite),
                     data_source,
@@ -155,7 +128,7 @@ class FoodService:
             return food_id
 
     def get_food(self, food_id: int, *, include_inactive: bool = True) -> dict[str, Any] | None:
-        sql = f"SELECT *, {FOOD_PROVENANCE_SQL} FROM foods WHERE id = ?"
+        sql = "SELECT * FROM foods WHERE id = ?"
         parameters: tuple[Any, ...] = (food_id,)
         if not include_inactive:
             sql += " AND active = 1"
@@ -187,7 +160,7 @@ class FoodService:
         where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
         with self.db.connection() as connection:
             rows = connection.execute(
-                f"SELECT *, {FOOD_PROVENANCE_SQL} FROM foods" + where + " ORDER BY is_favorite DESC, name, id",
+                "SELECT * FROM foods" + where + " ORDER BY is_favorite DESC, name, id",
                 parameters,
             ).fetchall()
         return [dict(row) for row in rows]
@@ -202,8 +175,7 @@ class FoodService:
         with self.db.connection() as connection:
             rows = connection.execute(
                 """
-                SELECT f.*, MAX(e.occurred_at COLLATE CALORIEK_LOCAL) AS last_used_at,
-                       (SELECT applied_at FROM schema_version WHERE version = 3) AS v3_applied_at
+                SELECT f.*, MAX(e.occurred_at COLLATE CALORIEK_LOCAL) AS last_used_at
                 FROM foods f
                 JOIN intake_events e
                   ON e.source_type = 'FOOD' AND e.source_id = f.id AND e.active = 1
@@ -225,10 +197,6 @@ class FoodService:
             "basis_amount",
             "basis_unit",
             "kj",
-            "protein_g",
-            "fat_g",
-            "carb_g",
-            "fiber_g",
             "default_serving",
             "is_favorite",
             "data_source",
@@ -269,9 +237,8 @@ class FoodService:
             normalized["basis_amount"] = _finite_number(
                 normalized["basis_amount"], "basis_amount", positive=True
             )
-        for field in ("kj", "protein_g", "fat_g", "carb_g", "fiber_g"):
-            if field in normalized:
-                normalized[field] = _finite_number(normalized[field], field)
+        if "kj" in normalized:
+            normalized["kj"] = _finite_number(normalized["kj"], "kj")
         if "default_serving" in normalized and normalized["default_serving"] is not None:
             normalized["default_serving"] = _finite_number(
                 normalized["default_serving"], "default_serving", positive=True
@@ -450,18 +417,7 @@ class FoodService:
             if cursor.rowcount != 1:
                 raise LookupError(f"serving {serving_id} does not exist")
 
-    @staticmethod
-    def _nutrition_for_base_amount(food: dict[str, Any], base_amount: float) -> dict[str, float]:
-        factor = float(base_amount) / float(food["basis_amount"])
-        return {
-            "kj": float(food["kj"]) * factor,
-            "protein": float(food["protein_g"]) * factor,
-            "fat": float(food["fat_g"]) * factor,
-            "carb": float(food["carb_g"]) * factor,
-            "fiber": float(food["fiber_g"]) * factor,
-        }
-
-    def calculate_nutrition(self, food_id: int, amount: float, *, unit: str | None = None) -> dict[str, float]:
+    def calculate_nutrition(self, food_id: int, amount: float, *, unit: str | None = None) -> dict[str, Any]:
         food = self.get_food(food_id, include_inactive=False)
         if food is None:
             raise LookupError(f"active food {food_id} does not exist")
@@ -469,7 +425,10 @@ class FoodService:
         unit_value = (unit or food["basis_unit"]).lower()
         if unit_value != food["basis_unit"]:
             raise ValueError(f"food {food_id} is measured in {food['basis_unit']}, not {unit_value}")
-        return self._nutrition_for_base_amount(food, amount_value)
+        return {
+            "kj": food_energy_kj(food, amount_value),
+            "composition": food_contribution(food, amount_value),
+        }
 
     def record_food_intake(
         self,
@@ -486,7 +445,7 @@ class FoodService:
         amount_value = _finite_number(amount, "amount", positive=True)
         with self.db.transaction() as connection:
             row = connection.execute(
-                f"SELECT *, {FOOD_PROVENANCE_SQL} FROM foods WHERE id = ? AND active = 1",
+                "SELECT * FROM foods WHERE id = ? AND active = 1",
                 (food_id,),
             ).fetchone()
             if row is None:
@@ -511,7 +470,7 @@ class FoodService:
             return save_source_snapshot(
                 self.db, connection, source_type="FOOD", source_id=food_id,
                 name=food["name"], amount=amount_value, unit=unit_value,
-                nutrients=self._nutrition_for_base_amount(food, base_amount),
+                energy_kj=food_energy_kj(food, base_amount),
                 composition=food_contribution(food, base_amount), occurred_at=occurred_at,
                 meal_type=normalize_meal_type(meal_type), note=note,
                 replace_event_id=replace_event_id,
@@ -530,7 +489,7 @@ class FoodService:
         kj: float,
         protein_g: float | None = None,
         fat_g: float | None = None,
-        carb_g: float | None = None,
+        carbs_g: float | None = None,
         fiber_g: float | None = None,
         occurred_at: datetime | date | str | None = None,
         meal_type: str = "OTHER",
@@ -539,50 +498,16 @@ class FoodService:
         name_value = name.strip()
         unit_value = unit.strip()
         amount_value = _finite_number(amount, "amount", positive=True)
-        values = [
-            _finite_number(value, label)
-            for value, label in zip(
-                (kj, protein_g or 0, fat_g or 0, carb_g or 0, fiber_g or 0),
-                ("kj", "protein_g", "fat_g", "carb_g", "fiber_g"),
-                strict=True,
-            )
-        ]
         if not name_value or not unit_value:
             raise ValueError("custom intake name and unit must not be empty")
-        composition_values = NutrientValues(protein_g, fiber_g, fat_g, carb_g)
-        composition = NutritionContribution(
-            composition_values, all(value is not None for value in composition_values.as_tuple()),
-        )
-        occurred_value, local_date = normalize_datetime(occurred_at)
-        timestamp = now_iso()
+        composition = NutritionContribution.from_values(NutrientValues(protein_g, fiber_g, fat_g, carbs_g))
         with self.db.transaction() as connection:
-            validate_fact_change(connection, local_date)
-            cursor = connection.execute(
-                """
-                INSERT INTO intake_events(
-                    occurred_at, local_date, source_type, source_id, meal_type,
-                    name_snapshot, amount, unit, kj_snapshot,
-                    protein_snapshot, fat_snapshot, carb_snapshot, fiber_snapshot,
-                    note, created_at, updated_at, active,
-                    protein_g, fiber_g, fat_g, carbs_g, nutrition_complete
-                ) VALUES (?, ?, 'CUSTOM', NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)
-                """,
-                (
-                    occurred_value,
-                    local_date,
-                    normalize_meal_type(meal_type),
-                    name_value,
-                    amount_value,
-                    unit_value,
-                    *values,
-                    note,
-                    timestamp,
-                    timestamp,
-                    *composition.snapshot_values(),
-                ),
+            return save_source_snapshot(
+                self.db, connection, source_type="CUSTOM", source_id=None,
+                name=name_value, amount=amount_value, unit=unit_value,
+                energy_kj=_finite_number(kj, "kj"), composition=composition,
+                occurred_at=occurred_at, meal_type=normalize_meal_type(meal_type), note=note,
             )
-            self.db.mark_dirty(local_date, connection=connection)
-            return int(cursor.lastrowid)
 
     def get_intake_event(self, event_id: int, *, include_inactive: bool = True) -> dict[str, Any] | None:
         sql = "SELECT * FROM intake_events WHERE id = ?"
@@ -630,9 +555,8 @@ class FoodService:
         """Correct one active fact; ordinary scaling never consults its source.
 
         Explicit snapshot totals apply to the final amount without scaling.
-        Unchanged effective nutrition does not migrate legacy NULL/0 flags.
-        A changed nutrition vector explicitly materializes known/unknown values;
-        legacy NOT NULL fields use zero placeholders only for unknown nutrients.
+        A changed nutrition vector explicitly sets known/unknown values.
+        Unchanged totals preserve completeness, including partial recipe subtotals.
         """
         event = self.get_intake_event(event_id, include_inactive=False)
         if event is None:
@@ -662,17 +586,15 @@ class FoodService:
         if snapshot is None:
             if amount_value != event["amount"]:
                 scale = amount_value / float(event["amount"])
-                for field in ("kj_snapshot", *LEGACY_SNAPSHOT_FIELDS, *NUTRIENT_NAMES):
+                for field in ("kj_snapshot", *NUTRIENT_NAMES):
                     value = event[field]
                     values[field] = None if value is None else _finite_number(float(value) * scale, field)
-                # Deliberately leave nutrition_complete untouched, including NULL.
+                # A portion change does not alter the completeness of a snapshot.
         else:
             values["kj_snapshot"] = _finite_number(snapshot.energy_kj, "energy_kj")
             nutrients = NutrientValues(*snapshot.nutrients.as_tuple())
             if nutrients != intake_contribution(event).values:
                 values.update(zip(NUTRIENT_NAMES, nutrients.as_tuple(), strict=True))
-                values.update(zip(LEGACY_SNAPSHOT_FIELDS,
-                                  (0.0 if value is None else value for value in nutrients.as_tuple()), strict=True))
                 values["nutrition_complete"] = int(all(value is not None for value in nutrients.as_tuple()))
         if all(event[field] == value for field, value in values.items()):
             return False

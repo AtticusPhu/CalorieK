@@ -40,6 +40,8 @@ data_location.json
 data_location.json.tmp
 exports/
 caloriek_export_*.json
+cal102_private_*.json
+.cal102-work-*/
 
 # Local configuration/secrets; templates may remain source-controlled
 .env

@@ -16,8 +16,7 @@ class NutritionService:
         normalized = normalize_date(day)
         with self.db.connection() as connection:
             rows = connection.execute(
-                "SELECT protein_g, fiber_g, fat_g, carbs_g, nutrition_complete, "
-                "protein_snapshot, fiber_snapshot, fat_snapshot, carb_snapshot "
+                "SELECT protein_g, fiber_g, fat_g, carbs_g, nutrition_complete "
                 "FROM intake_events WHERE active = 1 AND local_date = ? ORDER BY occurred_at COLLATE CALORIEK_LOCAL, id",
                 (normalized,),
             ).fetchall()

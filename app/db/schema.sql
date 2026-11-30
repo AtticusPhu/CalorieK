@@ -57,10 +57,10 @@ CREATE TABLE IF NOT EXISTS foods (
     basis_amount REAL NOT NULL DEFAULT 100 CHECK (basis_amount > 0),
     basis_unit TEXT NOT NULL CHECK (basis_unit IN ('g', 'ml')),
     kj REAL NOT NULL CHECK (kj >= 0),
-    protein_g REAL NOT NULL DEFAULT 0 CHECK (protein_g >= 0),
-    fat_g REAL NOT NULL DEFAULT 0 CHECK (fat_g >= 0),
-    carb_g REAL NOT NULL DEFAULT 0 CHECK (carb_g >= 0),
-    fiber_g REAL NOT NULL DEFAULT 0 CHECK (fiber_g >= 0),
+    protein_g_per_100_basis REAL CHECK (protein_g_per_100_basis BETWEEN 0 AND 1.7976931348623157e308),
+    fiber_g_per_100_basis REAL CHECK (fiber_g_per_100_basis BETWEEN 0 AND 1.7976931348623157e308),
+    fat_g_per_100_basis REAL CHECK (fat_g_per_100_basis BETWEEN 0 AND 1.7976931348623157e308),
+    carbs_g_per_100_basis REAL CHECK (carbs_g_per_100_basis BETWEEN 0 AND 1.7976931348623157e308),
     default_serving REAL,
     is_builtin INTEGER NOT NULL DEFAULT 0 CHECK (is_builtin IN (0, 1)),
     is_favorite INTEGER NOT NULL DEFAULT 0 CHECK (is_favorite IN (0, 1)),
@@ -127,14 +127,18 @@ CREATE TABLE IF NOT EXISTS intake_events (
     amount REAL NOT NULL CHECK (amount > 0),
     unit TEXT NOT NULL,
     kj_snapshot REAL NOT NULL CHECK (kj_snapshot >= 0),
-    protein_snapshot REAL NOT NULL DEFAULT 0 CHECK (protein_snapshot >= 0),
-    fat_snapshot REAL NOT NULL DEFAULT 0 CHECK (fat_snapshot >= 0),
-    carb_snapshot REAL NOT NULL DEFAULT 0 CHECK (carb_snapshot >= 0),
-    fiber_snapshot REAL NOT NULL DEFAULT 0 CHECK (fiber_snapshot >= 0),
+    protein_g REAL CHECK (protein_g BETWEEN 0 AND 1.7976931348623157e308),
+    fiber_g REAL CHECK (fiber_g BETWEEN 0 AND 1.7976931348623157e308),
+    fat_g REAL CHECK (fat_g BETWEEN 0 AND 1.7976931348623157e308),
+    carbs_g REAL CHECK (carbs_g BETWEEN 0 AND 1.7976931348623157e308),
+    nutrition_complete INTEGER NOT NULL CHECK (nutrition_complete IN (0, 1)),
     note TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
-    active INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1))
+    active INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1)),
+    CHECK (nutrition_complete = 0 OR (
+        protein_g IS NOT NULL AND fiber_g IS NOT NULL AND fat_g IS NOT NULL AND carbs_g IS NOT NULL
+    ))
 );
 
 CREATE INDEX IF NOT EXISTS idx_intake_date_time ON intake_events(local_date, occurred_at);

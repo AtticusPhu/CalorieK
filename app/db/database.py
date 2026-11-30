@@ -1,4 +1,4 @@
-"""SQLite connection, migration, and cache-invalidation primitives.
+"""SQLite connection, schema, and cache-invalidation primitives.
 
 The application keeps every write behind this module so that SQLite settings and
 transaction semantics are consistent outside the GUI as well as inside it.
@@ -6,16 +6,17 @@ transaction semantics are consistent outside the GUI as well as inside it.
 
 from __future__ import annotations
 
+import os
 import sqlite3
 from collections.abc import Iterator
-from contextlib import contextmanager, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
-from app.db.migrations import execute_schema, migrate_v1_to_v2, migrate_v2_to_v3, schema_sql_for_version, validate_schema
-from app.db.migrations.snapshot import create_pre_cal12_nutrition_snapshot, create_pre_migration_snapshot
-from app.db.nutrition_repair import has_cal12_nutrition_repair_candidates, repair_cal12_nutrition
+from app.db.migrations import (
+    current_schema_sql, execute_schema, read_schema_version, require_current_layout, validate_schema,
+)
 from app.db.writer_guard import WriterLease
 from app.timestamps import compare_local_timestamps, normalize_datetime, now_iso, parse_datetime
 from app.version import SCHEMA_VERSION
@@ -57,11 +58,6 @@ class Database:
         # Multiple objects on the owner thread share the same OS ownership.
         self._writer_lease = WriterLease(self.path)
         self.timeout = timeout
-        self.last_migration_snapshot: Path | None = None
-        self.last_migration_from_version: int | None = None
-        self.initial_schema_version: int | None = None
-        self.last_nutrition_repair_snapshot: Path | None = None
-        self.last_nutrition_repair_count = 0
 
     def connect(self) -> sqlite3.Connection:
         """Open a configured connection.
@@ -114,146 +110,79 @@ class Database:
         finally:
             connection.close()
 
-    @staticmethod
-    def _initialization_version(connection: sqlite3.Connection) -> int:
-        """Reject unknown schemas before any journal-mode or schema writes."""
+    def _ensure_wal(self) -> None:
+        """Activate a validated database under its existing writer lease."""
 
-        tables = {
-            row[0] for row in connection.execute(
-                "SELECT name FROM sqlite_master WHERE type = 'table' "
-                "AND name NOT LIKE 'sqlite_%'"
-            )
-        }
-        current = (
-            connection.execute(
-                "SELECT COALESCE(MAX(version), 0) FROM schema_version"
-            ).fetchone()[0]
-            if "schema_version" in tables else 0
-        )
-        if not isinstance(current, int) or current < 0:
-            raise RuntimeError("database has an invalid schema version")
-        if current > LATEST_SCHEMA_VERSION:
-            raise RuntimeError(
-                f"database schema {current} is newer than supported "
-                f"schema {LATEST_SCHEMA_VERSION}"
-            )
-        if current == 0 and tables - {"schema_version"}:
-            raise RuntimeError("existing database has no valid schema version")
-        return current
+        self.check_access()
+        try:
+            # Never create a replacement if the validated file disappeared.
+            with closing(sqlite3.connect(
+                self.path.as_uri() + "?mode=rw", uri=True, timeout=self.timeout,
+                isolation_level=None,
+            )) as connection:
+                connection.execute("PRAGMA trusted_schema = OFF")
+                # Read through the writable pager even if already in WAL mode,
+                # so SQLite can clean up its sidecars when this is the last close.
+                if read_schema_version(connection) != LATEST_SCHEMA_VERSION:
+                    raise RuntimeError("database version changed before WAL activation")
+                mode = connection.execute("PRAGMA journal_mode").fetchone()
+                if not mode or mode[0] != "wal":
+                    mode = connection.execute("PRAGMA journal_mode = WAL").fetchone()
+                if not mode or mode[0] != "wal":
+                    raise RuntimeError("could not enable WAL for the validated database")
+        except sqlite3.Error as exc:
+            raise RuntimeError(f"could not enable WAL for the validated database: {exc}") from exc
 
-    def initialize(self, *, seed_foods: bool = True) -> None:
-        """Create/migrate atomically; retain original data before any upgrade."""
+    def initialize(self, *, seed_foods: bool = True) -> bool:
+        """Validate or create the current schema before enabling runtime WAL."""
 
-        self.last_migration_snapshot = None
-        self.last_migration_from_version = None
-        self.initial_schema_version = None
-        self.last_nutrition_repair_snapshot = None
-        self.last_nutrition_repair_count = 0
-        with self.connection() as connection:
-            current = self._initialization_version(connection)
-            if current:
-                validate_schema(connection, current)
-            # Existing v3 must have no live mutation before a repair snapshot:
-            # even a DELETE -> WAL header change would violate that guarantee.
-            # Preserve its current mode (normally WAL). New/legacy initialization
-            # and the backup restore staging flow still explicitly enable WAL.
-            if current != 3:
-                mode = connection.execute("PRAGMA journal_mode = WAL").fetchone()
-                if not mode or str(mode[0]).lower() != "wal":
-                    raise RuntimeError("could not enable WAL before database initialization")
-            connection.execute("BEGIN IMMEDIATE")
+        self.check_access()
+        try:
+            existing = self.path.stat()
+        except FileNotFoundError:
+            pass
+        else:
+            require_current_layout(self.path)
+            with closing(sqlite3.connect(
+                self.path.as_uri() + "?mode=ro", uri=True, timeout=self.timeout,
+            )) as connection:
+                connection.execute("PRAGMA trusted_schema = OFF")
+                connection.execute("BEGIN")
+                validate_schema(connection)
+            if not os.path.samestat(existing, self.path.stat()):
+                raise RuntimeError("database file changed during validation")
+            self._ensure_wal()
+            return False
+
+        # An absent main file with existing sidecars is not a new database.
+        for suffix in ("-wal", "-shm", "-journal"):
             try:
-                repaired_count = 0
-                # Re-read under the writer lock: another process may have finished
-                # its upgrade since preflight. Never apply an upgrade twice.
-                current = self._initialization_version(connection)
-                original_version = current
-                self.initial_schema_version = current
-                timestamp = now_iso()
-                if current == 0:
-                    execute_schema(connection, schema_sql_for_version(LATEST_SCHEMA_VERSION))
-                elif current in (1, 2):
-                    validate_schema(connection, current)
-                    try:
-                        if current == 1:
-                            self.last_migration_snapshot = create_pre_migration_snapshot(
-                                self.path, timeout=self.timeout
-                            )
-                        else:
-                            self.last_migration_snapshot = create_pre_migration_snapshot(
-                                self.path, timeout=self.timeout, from_version=2, to_version=3,
-                            )
-                    except Exception as exc:
-                        raise RuntimeError(
-                            f"pre-migration safety snapshot failed; migration was not started: {exc}"
-                        ) from exc
-                    self.last_migration_from_version = current
-                    if current == 1:
-                        migrate_v1_to_v2(connection, timestamp)
-                        connection.execute(
-                            "INSERT INTO schema_version(version, applied_at) VALUES (2, ?)",
-                            (timestamp,),
-                        )
-                    migrate_v2_to_v3(connection)
-                elif current == LATEST_SCHEMA_VERSION:
-                    validate_schema(connection, current)
-                    if current == 3 and has_cal12_nutrition_repair_candidates(connection):
-                        try:
-                            self.last_nutrition_repair_snapshot = create_pre_cal12_nutrition_snapshot(
-                                self.path, timeout=self.timeout,
-                            )
-                        except Exception as exc:
-                            raise RuntimeError(
-                                f"CAL-12 pre-repair safety snapshot failed; repair was not started: {exc}"
-                            ) from exc
-                        repaired_count = repair_cal12_nutrition(connection)
-                else:
-                    raise RuntimeError(f"unsupported database schema {current}")
-                if original_version != LATEST_SCHEMA_VERSION:
-                    connection.execute(
-                        "INSERT OR IGNORE INTO schema_version(version, applied_at) VALUES (?, ?)",
-                        (LATEST_SCHEMA_VERSION, timestamp),
-                    )
-                if original_version in (0, 1):
-                    connection.execute(
-                        "INSERT OR IGNORE INTO recalculation_state(id, dirty_from_date, updated_at) "
-                        "VALUES (1, NULL, ?)",
-                        (timestamp,),
-                    )
-                # A v0.0.1 upgrade is metadata-only, even when initialize uses
-                # its default arguments. Seeding can insert rows/advance IDs.
-                if seed_foods and original_version in (0, 1):
-                    from app.db.seed_foods import seed_builtin_foods
+                Path(f"{self.path}{suffix}").lstat()
+            except FileNotFoundError:
+                continue
+            raise RuntimeError("database main file is missing but SQLite sidecars remain")
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        # Do not initialize over a file that appeared after the existence check.
+        with self.path.open("xb"):
+            pass
+        with self.transaction() as connection:
+            execute_schema(connection, current_schema_sql())
+            timestamp = now_iso()
+            connection.execute(
+                "INSERT INTO schema_version(version, applied_at) VALUES (?, ?)",
+                (LATEST_SCHEMA_VERSION, timestamp),
+            )
+            connection.execute(
+                "INSERT INTO recalculation_state(id, dirty_from_date, updated_at) VALUES (1, NULL, ?)",
+                (timestamp,),
+            )
+            if seed_foods:
+                from app.db.seed_foods import seed_builtin_foods
 
-                    seed_builtin_foods(connection)
-                connection.commit()
-                self.last_nutrition_repair_count = repaired_count
-            except BaseException as exc:
-                try:
-                    connection.rollback()
-                except Exception as rollback_error:
-                    if self.last_nutrition_repair_snapshot is not None:
-                        raise RuntimeError(
-                            f"CAL-12 nutrition repair failed: {exc}; rollback also failed: {rollback_error}; "
-                            f"recover from original schema-v3 safety snapshot: {self.last_nutrition_repair_snapshot}"
-                        ) from exc
-                    if self.last_migration_snapshot is not None:
-                        raise RuntimeError(
-                            f"database migration failed: {exc}; rollback also failed: {rollback_error}; "
-                            f"recover from original schema-v{self.last_migration_from_version} safety snapshot: {self.last_migration_snapshot}"
-                        ) from exc
-                    raise
-                if self.last_nutrition_repair_snapshot is not None and isinstance(exc, Exception):
-                    raise RuntimeError(
-                        f"CAL-12 nutrition repair failed and was rolled back: {exc}; "
-                        f"original schema-v3 safety snapshot: {self.last_nutrition_repair_snapshot}"
-                    ) from exc
-                if self.last_migration_snapshot is not None and isinstance(exc, Exception):
-                    raise RuntimeError(
-                        f"database migration failed and was rolled back: {exc}; "
-                        f"original schema-v{self.last_migration_from_version} safety snapshot: {self.last_migration_snapshot}"
-                    ) from exc
-                raise
+                seed_builtin_foods(connection)
+            validate_schema(connection)
+        self._ensure_wal()
+        return True
 
     def get_schema_version(self) -> int:
         with self.connection() as connection:

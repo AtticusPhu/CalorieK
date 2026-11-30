@@ -1,84 +1,41 @@
-"""Versioned schema contracts and the one-way kcal storage import boundary."""
+"""Canonical SQLite layout and read-only schema validation helpers."""
 
 from __future__ import annotations
 
-import math
 import re
 import sqlite3
 from contextlib import closing
 from pathlib import Path
 from typing import Any
 
-from app.energy_units import KJ_PER_KCAL, kcal_to_kj
+from app.version import SCHEMA_VERSION
 
 
-ENERGY_COLUMN_MIGRATIONS = {
-    "foods": (("kcal", "kj"),),
-    "intake_events": (("kcal_snapshot", "kj_snapshot"),),
-    "exercise_types": (("default_active_kcal", "default_active_kj"),),
-    "exercise_events": (("active_kcal", "active_kj"),),
-    "calibration_runs": (("calibration_kcal_day", "calibration_kj_day"),),
-    "daily_metrics_cache": (
-        ("intake_kcal", "intake_kj"),
-        ("baseline_kcal", "baseline_kj"),
-        ("exercise_kcal", "exercise_kj"),
-        ("total_burn_kcal", "total_burn_kj"),
-        ("balance_kcal", "balance_kj"),
-        ("calibration_kcal", "calibration_kj"),
-    ),
-}
-
-# Add only nullable metadata, without rewriting historical facts. CAL-12 reads
-# legacy values using food provenance / the snapshot completeness tri-state.
-NUTRITION_COLUMN_MIGRATIONS = {
-    "foods": tuple(
-        (name, f"REAL CHECK ({name} IS NULL OR {name} >= 0)")
-        for name in ("protein_g_per_100g", "fiber_g_per_100g", "fat_g_per_100g", "carbs_g_per_100g")
-    ),
-    "intake_events": tuple(
-        (name, f"REAL CHECK ({name} IS NULL OR {name} >= 0)")
-        for name in ("protein_g", "fiber_g", "fat_g", "carbs_g")
-    ) + (("nutrition_complete", "INTEGER CHECK (nutrition_complete IS NULL OR nutrition_complete IN (0, 1))"),),
-}
+def current_schema_sql() -> str:
+    return (Path(__file__).parent.parent / "schema.sql").read_text(encoding="utf-8")
 
 
-def _nutrition_ddl() -> str:
-    return "\n".join(
-        f'ALTER TABLE "{table}" ADD COLUMN "{name}" {definition};'
-        for table, columns in NUTRITION_COLUMN_MIGRATIONS.items()
-        for name, definition in columns
-    )
+def read_schema_version(connection: sqlite3.Connection) -> int:
+    row = connection.execute("SELECT MAX(version) FROM schema_version").fetchone()
+    if not row or type(row[0]) is not int or row[0] < 1:
+        raise RuntimeError("database has no valid schema version")
+    return row[0]
 
 
-def schema_sql_for_version(version: int) -> str:
-    """Return frozen legacy contracts plus the additive v3 extension.
+def require_current_layout(path: Path) -> None:
+    """Screen the layout without opening a writable SQLite handle."""
 
-    Keep this explicit version boundary when introducing future migrations: the
-    v1 contract must continue to describe legacy bytes before they are upgraded.
-    """
-
-    if version not in (1, 2, 3):
-        raise RuntimeError(f"unsupported schema version: {version}")
-    sql = (Path(__file__).parent.parent / "schema.sql").read_text(encoding="utf-8")
-    if version == 1:
-        for columns in ENERGY_COLUMN_MIGRATIONS.values():
-            for old_name, new_name in columns:
-                sql = re.sub(rf"\b{new_name}\b", old_name, sql)
-    if version == 3:
-        sql += "\n" + _nutrition_ddl() + "\n"
-    return sql
-
-
-def migrate_v2_to_v3(connection: sqlite3.Connection) -> None:
-    """Only append unknown nutrition columns inside the caller's transaction.
-
-    No UPDATE/DELETE, seeding, energy conversion or cache invalidation belongs
-    here. The original column values, timestamps and sequence values survive.
-    """
-
-    validate_schema(connection, 2)
-    execute_schema(connection, _nutrition_ddl())
-    validate_schema(connection, 3)
+    # Immutable is only a side-effect-free layout gate, not a data snapshot.
+    # Callers validate the current contents with an ordinary SQLite reader.
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True)) as connection:
+        connection.execute("PRAGMA trusted_schema = OFF")
+        version = read_schema_version(connection)
+        if version > SCHEMA_VERSION:
+            raise RuntimeError(f"database schema {version} is newer than supported schema {SCHEMA_VERSION}")
+        if version != SCHEMA_VERSION:
+            guidance = " Use the offline CAL-102 converter." if version == 3 else ""
+            raise RuntimeError(f"unsupported database schema {version}; expected {SCHEMA_VERSION}.{guidance}")
+        validate_schema(connection, structure_only=True)
 
 
 def execute_schema(connection: sqlite3.Connection, sql: str) -> None:
@@ -122,7 +79,7 @@ def _definition_tokens(sql: str) -> tuple[str, ...]:
 def schema_signature(connection: sqlite3.Connection) -> dict[str, Any]:
     tables = connection.execute(
         "SELECT name, sql FROM sqlite_master WHERE type = 'table' "
-        "AND name NOT LIKE 'sqlite_%' ORDER BY name"
+        "AND name NOT GLOB 'sqlite_*' ORDER BY name"
     ).fetchall()
     signature: dict[str, Any] = {}
     for raw_name, definition in tables:
@@ -130,11 +87,16 @@ def schema_signature(connection: sqlite3.Connection) -> dict[str, Any]:
         quoted = name.replace('"', '""')
         indexes = []
         for index in connection.execute(f'PRAGMA index_list("{quoted}")'):
-            index_name = str(index[1]).replace('"', '""')
+            index_name = str(index[1])
+            index_quoted = index_name.replace('"', '""')
             columns = tuple(
-                row[2] for row in connection.execute(f'PRAGMA index_info("{index_name}")')
+                tuple(row[1:]) for row in connection.execute(f'PRAGMA index_xinfo("{index_quoted}")')
             )
-            indexes.append((index[2], columns, index[4]))
+            sql = connection.execute(
+                "SELECT sql FROM sqlite_master WHERE type='index' AND name=?", (index_name,),
+            ).fetchone()
+            tokens = _definition_tokens(sql[0]) if sql and sql[0] is not None else ()
+            indexes.append((index_name, index[2], index[3], index[4], columns, tokens))
         signature[name] = {
             "definition": _definition_tokens(definition),
             "columns": [tuple(row[1:6]) for row in connection.execute(f'PRAGMA table_info("{quoted}")')],
@@ -144,11 +106,19 @@ def schema_signature(connection: sqlite3.Connection) -> dict[str, Any]:
     return signature
 
 
-def validate_schema(connection: sqlite3.Connection, version: int) -> None:
-    """Reject damaged or mislabeled databases before any migration/seed writes."""
+def validate_schema(
+    connection: sqlite3.Connection,
+    version: int = SCHEMA_VERSION,
+    *,
+    reference_sql: str | None = None,
+    structure_only: bool = False,
+) -> None:
+    """Check the exact layout and contents against a trusted DDL reference."""
 
+    if version != SCHEMA_VERSION and reference_sql is None:
+        raise RuntimeError(f"unsupported database schema {version}")
     with closing(sqlite3.connect(":memory:")) as expected:
-        expected.executescript(schema_sql_for_version(version))
+        expected.executescript(current_schema_sql() if reference_sql is None else reference_sql)
         expected_signature = schema_signature(expected)
     actual_signature = schema_signature(connection)
     mismatches = sorted(
@@ -157,85 +127,20 @@ def validate_schema(connection: sqlite3.Connection, version: int) -> None:
     )
     if mismatches:
         raise RuntimeError("database schema structure is invalid: " + ", ".join(mismatches))
-    if any(
-        not isinstance(row[0], int) or not 1 <= row[0] <= version
-        for row in connection.execute("SELECT version FROM schema_version")
+    if connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type IN ('trigger', 'view') LIMIT 1"
+    ).fetchone() is not None:
+        raise RuntimeError("database contains unsupported triggers or views")
+    if read_schema_version(connection) != version or any(
+        type(row[0]) is not int or not 1 <= row[0] <= version
+        or not isinstance(row[1], str) or not row[1]
+        for row in connection.execute("SELECT version, applied_at FROM schema_version")
     ):
         raise RuntimeError("database has an invalid schema version history")
+    if structure_only:
+        return
     integrity = connection.execute("PRAGMA integrity_check").fetchone()
     if not integrity or integrity[0] != "ok":
         raise RuntimeError("database integrity check failed")
     if connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
         raise RuntimeError("database contains invalid foreign keys")
-    if connection.execute(
-        "SELECT name FROM sqlite_master WHERE type IN ('trigger', 'view')"
-    ).fetchone() is not None:
-        raise RuntimeError("database contains unsupported triggers or views")
-
-
-def migrate_v1_to_v2(connection: sqlite3.Connection, timestamp: str) -> None:
-    """Convert a validated v1 database inside the caller's atomic transaction."""
-
-    validate_schema(connection, 1)
-    # REAL affinity alone permits text and infinity. Refuse those values before
-    # SQLite multiplication can silently coerce text to zero or overflow a REAL.
-    for table, columns in ENERGY_COLUMN_MIGRATIONS.items():
-        for old_name, _ in columns:
-            for (value,) in connection.execute(f'SELECT "{old_name}" FROM "{table}"'):
-                if value is not None and (
-                    not isinstance(value, (int, float))
-                    or not math.isfinite(kcal_to_kj(value))
-                ):
-                    raise RuntimeError(f"legacy energy value is invalid: {table}.{old_name}")
-    for table, columns in ENERGY_COLUMN_MIGRATIONS.items():
-        for old_name, new_name in columns:
-            connection.execute(
-                f'ALTER TABLE "{table}" RENAME COLUMN "{old_name}" TO "{new_name}"'
-            )
-            connection.execute(
-                f'UPDATE "{table}" SET "{new_name}" = "{new_name}" * ?',
-                (KJ_PER_KCAL,),
-            )
-
-    setting = connection.execute(
-        "SELECT value FROM app_settings WHERE key = 'kcal_per_kg'"
-    ).fetchone()
-    if connection.execute(
-        "SELECT 1 FROM app_settings WHERE key = 'kj_per_kg'"
-    ).fetchone() is not None:
-        # v1 never wrote this key. Even without the legacy key its provenance is
-        # ambiguous, so do not guess a unit and silently reinterpret user data.
-        raise RuntimeError("legacy database contains ambiguous energy-to-weight settings")
-    if setting is not None:
-        try:
-            converted = kcal_to_kj(float(setting[0]))
-        except (TypeError, ValueError, OverflowError) as exc:
-            raise RuntimeError("legacy energy-to-weight setting is invalid") from exc
-        if not math.isfinite(converted) or converted <= 0:
-            raise RuntimeError("legacy energy-to-weight setting is invalid")
-        connection.execute(
-            "UPDATE app_settings SET key = 'kj_per_kg', value = ?, updated_at = ? "
-            "WHERE key = 'kcal_per_kg'",
-            (repr(converted), timestamp),
-        )
-
-    # Derived results are reproducible. Rebuild them under the new calculation
-    # version rather than trusting old results after crossing the unit boundary.
-    earliest = connection.execute(
-        "SELECT MIN(day) FROM ("
-        "SELECT local_date AS day FROM weight_measurements UNION ALL "
-        "SELECT local_date FROM intake_events UNION ALL "
-        "SELECT local_date FROM exercise_events UNION ALL "
-        "SELECT effective_from FROM profile_revisions UNION ALL "
-        "SELECT date FROM daily_metrics_cache UNION ALL "
-        "SELECT dirty_from_date FROM recalculation_state)"
-    ).fetchone()[0]
-    connection.execute("DELETE FROM daily_metrics_cache")
-    connection.execute("DELETE FROM calibration_runs")
-    connection.execute(
-        "INSERT INTO recalculation_state(id, dirty_from_date, updated_at) VALUES (1, ?, ?) "
-        "ON CONFLICT(id) DO UPDATE SET dirty_from_date = excluded.dirty_from_date, "
-        "updated_at = excluded.updated_at",
-        (earliest, timestamp),
-    )
-    validate_schema(connection, 2)
