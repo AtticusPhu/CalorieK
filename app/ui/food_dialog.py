@@ -1,11 +1,11 @@
-"""Food and recipe intake entry workflow."""
+"""Food, recipe and CUSTOM intake entry workflow."""
 
 from __future__ import annotations
 
-from app.energy_units import format_energy
+from app.energy_units import EnergyUnit, format_energy
 from .numeric_input import EnergySpinBox, PreciseDoubleSpinBox
 from .nutrition import NUTRIENT_CAPTIONS, OptionalNutrientEditor
-from app.nutrition import NUTRIENT_NAMES, NutrientValues, format_nutrient
+from app.nutrition import NUTRIENT_NAMES, NutrientValues, NutritionContribution, format_nutrient
 
 from typing import cast
 
@@ -37,6 +37,7 @@ from .context import (
     IntakeEditDraft,
     IntakeSnapshotEdit,
     CustomIntakeEdit,
+    CustomIntakeDraft,
     RecordRecalculationError,
     PostCommitRecalculationError,
     IntakeDraft,
@@ -52,6 +53,18 @@ _UNIT_LABELS = {
     "serving": "份",
     "ratio_percent": "食谱比例 (%)",
 }
+_CUSTOM_REQUIRED = "请输入名称、单位与总能量。总能量为 0 时请勾选确认。"
+
+
+def _nutrition_summary(energy: float | None, composition: NutritionContribution, unit: EnergyUnit) -> str:
+    parts = [format_energy(energy, unit)] if energy is not None else []
+    parts.extend(
+        f"{caption} {format_nutrient(getattr(composition.values, name))}"
+        for name, caption in zip(NUTRIENT_NAMES, NUTRIENT_CAPTIONS, strict=True)
+    )
+    if not composition.complete:
+        parts.append("营养不完整")
+    return "  ·  ".join(parts)
 
 
 class FoodDialog(QDialog):
@@ -76,6 +89,9 @@ class FoodDialog(QDialog):
         helper = QLabel("历史事件会保存营养快照；以后修改食品或食谱不会改变这次记录。")
         helper.setObjectName("muted")
         helper.setWordWrap(True)
+        self.custom_entry = QCheckBox("自定义录入")
+        self.custom_entry.setVisible(record is None)
+        self.custom_entry.toggled.connect(self._toggle_custom_entry)
         self.replace_source = QCheckBox("更换食品 / 食谱或单位（按当前来源重新计算快照）")
         self.replace_source.setVisible(record is not None)
         self.replace_source.toggled.connect(self._toggle_replacement)
@@ -111,7 +127,7 @@ class FoodDialog(QDialog):
         self._search_timer.timeout.connect(self._refresh_search)
         self.search_edit.textChanged.connect(lambda _text: self._search_timer.start())
 
-        form = QFormLayout()
+        form = self._entry_form = QFormLayout()
         form.setVerticalSpacing(11)
         self.selected_label = QLabel("请先选择食品或食谱")
         self.selected_label.setObjectName("muted")
@@ -121,7 +137,11 @@ class FoodDialog(QDialog):
         self.nutrition_label = QLabel("营养信息会由所选项目提供")
         self.nutrition_label.setObjectName("muted")
         self.nutrition_label.setWordWrap(True)
-        form.addRow("参考营养", self.nutrition_label)
+        if record is not None:
+            form.addRow("参考营养", self.nutrition_label)
+        else:
+            self.nutrition_label.setAccessibleName("本次份量预览")
+            self.nutrition_label.setTextFormat(Qt.TextFormat.PlainText)
 
         self.at_edit = QDateTimeEdit(QDateTime.currentDateTime())
         self.at_edit.setCalendarPopup(True)
@@ -169,13 +189,22 @@ class FoodDialog(QDialog):
         self.custom_unit.setAccessibleName("自定义记录单位")
         custom_form.addRow("名称 *", self.custom_name)
         custom_form.addRow("单位 *", self.custom_unit)
+        if record is None:
+            self.custom_amount = PreciseDoubleSpinBox()
+            self.custom_amount.setRange(0.01, 100000.0)
+            self.custom_amount.setValue(1.0)
+            self.custom_amount.setAccessibleName("自定义录入份量")
+            custom_form.addRow("份量 *", self.custom_amount)
         self.custom_fields.setVisible(record is not None and record.intake_source_type == "CUSTOM")
 
-        self.snapshot_fields = QGroupBox("这条记录的历史总量（不是每 100g 数值）")
+        self.snapshot_fields = QGroupBox(
+            "这条记录的历史总量（不是每 100g 数值）" if record is not None else "本次摄入总量",
+        )
         snapshot_form = QFormLayout(self.snapshot_fields)
         self.snapshot_hint = QLabel(
             "普通份量更正按原快照比例缩放；勾选手动修正后，下方数值是最终份量的总量，"
             "不再随份量自动缩放。修改营养将明确保存四项已知 / 未知状态；未知不按零计算。"
+            if record is not None else "填写本次份量的总能量和营养克数。勾选每项营养的已知状态后填写数值。"
         )
         self.snapshot_hint.setWordWrap(True)
         snapshot_form.addRow(self.snapshot_hint)
@@ -186,11 +215,12 @@ class FoodDialog(QDialog):
         self.snapshot_energy = EnergySpinBox(unit=self._energy_unit)
         self.snapshot_energy.set_kj_range(0, 1e9)
         self.snapshot_energy.setAccessibleName("这条记录的能量总量")
-        self.snapshot_unit.currentIndexChanged.connect(
-            lambda _index: self.snapshot_energy.set_display_unit(self.snapshot_unit.currentData())
-        )
+        self.snapshot_unit.currentIndexChanged.connect(self._snapshot_unit_changed)
         snapshot_form.addRow("能量显示单位", self.snapshot_unit)
         snapshot_form.addRow("能量总量 *", self.snapshot_energy)
+        if record is None:
+            self.zero_energy = QCheckBox("确认总能量为 0")
+            snapshot_form.addRow(self.zero_energy)
         self.nutrient_editors = {}
         for name, caption in zip(NUTRIENT_NAMES, NUTRIENT_CAPTIONS, strict=True):
             editor = OptionalNutrientEditor(caption)
@@ -216,24 +246,89 @@ class FoodDialog(QDialog):
         layout.setSpacing(14)
         layout.addWidget(title)
         layout.addWidget(helper)
+        layout.addWidget(self.custom_entry)
         layout.addWidget(self.replace_source)
         layout.addWidget(self.manual_snapshot)
         layout.addWidget(self.tabs, 1)
         body = QWidget()
         body_layout = QVBoxLayout(body)
         body_layout.setContentsMargins(0, 0, 0, 0)
+        if record is None:
+            body_layout.addWidget(self.custom_fields)
         body_layout.addLayout(form)
-        body_layout.addWidget(self.custom_fields)
+        if record is not None:
+            body_layout.addWidget(self.custom_fields)
         body_layout.addWidget(self.snapshot_fields)
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         scroll.setWidget(body)
         layout.addWidget(scroll, 2)
+        if record is None:
+            layout.addWidget(self.nutrition_label)
+            self._preview_timer = QTimer(self)
+            self._preview_timer.setSingleShot(True)
+            self._preview_timer.timeout.connect(self._refresh_portion_preview)
+            self.finished.connect(self._preview_timer.stop)
+            self.amount_spin.valueChanged.connect(self._queue_preview)
+            self.custom_name.textChanged.connect(self._queue_preview)
+            self.custom_unit.textChanged.connect(self._queue_preview)
+            self.custom_amount.valueChanged.connect(self._queue_preview)
+            self.snapshot_energy.valueChanged.connect(self._queue_preview)
+            self.zero_energy.toggled.connect(self._queue_preview)
+            for editor in self.nutrient_editors.values():
+                editor.known.toggled.connect(self._queue_preview)
+                editor.spin.valueChanged.connect(self._queue_preview)
         layout.addWidget(self.buttons)
         self._load_initial_sections()
         if record is not None:
             self._restore_snapshot_fields(initial=True)
+        else:
+            self._refresh_portion_preview()
+
+    def _toggle_custom_entry(self, checked: bool) -> None:
+        self.tabs.setVisible(not checked)
+        for widget in (self.selected_label, self.amount_spin, self.unit_combo):
+            self._entry_form.setRowVisible(widget, not checked)
+        self.custom_fields.setVisible(checked)
+        self.snapshot_fields.setVisible(checked)
+        self.snapshot_fields.setEnabled(checked)
+        save = self.buttons.button(QDialogButtonBox.StandardButton.Save)
+        save.setEnabled(not self.changed and (checked or self._selected is not None))
+        if checked:
+            self.custom_name.setFocus()
+        self._queue_preview()
+
+    def _snapshot_unit_changed(self) -> None:
+        self.snapshot_energy.set_display_unit(self.snapshot_unit.currentData())
+        self._queue_preview()
+
+    def _queue_preview(self) -> None:
+        if self._record is None and not self.changed:
+            self.nutrition_label.setText("正在更新份量预览…")
+            # Read after Qt settles the unit, quantity and precise widget values.
+            self._preview_timer.start(0)
+
+    def _refresh_portion_preview(self) -> None:
+        self._preview_timer.stop()
+        if self.changed:
+            return
+        custom = self.custom_entry.isChecked()
+        if custom:
+            self.zero_energy.setVisible(self.snapshot_energy.energy_kj() == 0)
+        draft = self._entry_draft()
+        if draft is None:
+            self.nutrition_label.setText(_CUSTOM_REQUIRED if custom else "请选择食品、食谱或自定义录入。")
+            return
+        try:
+            portion = self._context.preview_intake(draft)
+        except Exception as exc:
+            self.nutrition_label.setText(f"暂时无法预览本次份量。\n{exc}")
+            return
+        unit = self.snapshot_energy.display_unit if custom else self._energy_unit
+        self.nutrition_label.setText(
+            "本次份量合计  ·  " + _nutrition_summary(portion.energy_kj, portion.composition, unit),
+        )
 
     def _restore_snapshot_fields(self, *, initial: bool = False) -> None:
         record = self._record
@@ -351,32 +446,30 @@ class FoodDialog(QDialog):
         source = None if item is None else item.data(Qt.ItemDataRole.UserRole)
         self._selected = cast(IntakeSourceDTO | None, source)
         save = self.buttons.button(QDialogButtonBox.StandardButton.Save)
-        save.setEnabled(self._selected is not None)
+        save.setEnabled(not self.changed and (self._selected is not None or self.custom_entry.isChecked()))
         if self._selected is None:
             self.selected_label.setText("请先选择食品或食谱")
-            self.nutrition_label.setText("营养信息会由所选项目提供")
+            if self._record is not None:
+                self.nutrition_label.setText("营养信息会由所选项目提供")
             self.unit_combo.clear()
+            self._queue_preview()
             return
 
         selected = self._selected
         kind = "食谱" if selected.source_type == "recipe" else "食品"
         self.selected_label.setText(f"{selected.name} · {kind}")
-        nutrition = []
-        if selected.kj_reference is not None:
-            nutrition.append(format_energy(selected.kj_reference, self._energy_unit))
-        nutrition.extend(
-            f"{caption} {format_nutrient(getattr(selected.composition.values, name))}"
-            for name, caption in zip(NUTRIENT_NAMES, NUTRIENT_CAPTIONS, strict=True)
-        )
-        if not selected.composition.complete:
-            nutrition.append("营养不完整")
-        self.nutrition_label.setText("  ·  ".join(nutrition))
+        if self._record is not None:
+            self.nutrition_label.setText(
+                _nutrition_summary(selected.kj_reference, selected.composition, self._energy_unit),
+            )
 
         self.unit_combo.blockSignals(True)
         self.unit_combo.clear()
         units = selected.allowed_units or (("g", "ratio_percent") if selected.source_type == "recipe" else ("g",))
         for unit in units:
             self.unit_combo.addItem(_UNIT_LABELS.get(unit, unit), unit)
+        if self._record is None and selected.source_type == "recipe":
+            self.unit_combo.addItem("份食谱（1 份 = 100%）", "recipe")
         for serving in selected.servings:
             serving_unit_label = _UNIT_LABELS.get(
                 serving.serving_unit, serving.serving_unit
@@ -402,33 +495,32 @@ class FoodDialog(QDialog):
             self.amount_spin.setSuffix(f" {suffix}")
             if reset_amount:
                 self.amount_spin.setValue(choice.serving_amount)
-            return
-        unit = choice
-        if unit == "ratio_percent":
+        elif choice == "recipe":
+            self.amount_spin.setRange(0.01, 100.0)
+            self.amount_spin.setSuffix(" 份")
+            self.amount_spin.setValue(1.0)
+        elif choice == "ratio_percent":
             self.amount_spin.setRange(0.1, 1000.0)
             self.amount_spin.setDecimals(2)
             self.amount_spin.setSuffix(" %")
-            if self.amount_spin.value() > 1000:
+            if self.amount_spin.value() > 1000 or (reset_amount and self._record is None):
                 self.amount_spin.setValue(100.0)
-        elif unit == "serving":
+        elif choice == "serving":
             self.amount_spin.setRange(0.1, 100.0)
             self.amount_spin.setDecimals(2)
             self.amount_spin.setSuffix(" 份")
         else:
             self.amount_spin.setRange(0.1, 100000.0)
             self.amount_spin.setDecimals(2)
-            self.amount_spin.setSuffix(f" {unit or ''}")
+            self.amount_spin.setSuffix(f" {choice or ''}")
+        self._queue_preview()
 
-    def _save(self) -> None:
-        if self._record is not None and not self.replace_source.isChecked():
-            self._save_edit(None)
-            return
-        if self._selected is None or self.unit_combo.currentData() is None:
-            QMessageBox.warning(self, "请选择项目", "请先选择食品或食谱。")
-            return
+    def _catalog_draft(self) -> IntakeDraft | None:
         choice = self.unit_combo.currentData()
+        if self._selected is None or choice is None:
+            return None
         serving = choice if isinstance(choice, FoodServingDTO) else None
-        draft = IntakeDraft(
+        return IntakeDraft(
             occurred_at=self._occurred_at(),
             source_type=self._selected.source_type,
             source_id=self._selected.source_id,
@@ -438,23 +530,55 @@ class FoodDialog(QDialog):
             note=self.note_edit.toPlainText().strip(),
             serving_id=serving.serving_id if serving else None,
         )
+
+    def _entry_draft(self) -> IntakeDraft | CustomIntakeDraft | None:
+        if not self.custom_entry.isChecked():
+            return self._catalog_draft()
+        name, unit = self.custom_name.text().strip(), self.custom_unit.text().strip()
+        energy = self.snapshot_energy.energy_kj()
+        if not name or not unit or (energy == 0 and not self.zero_energy.isChecked()):
+            return None
+        return CustomIntakeDraft(
+            occurred_at=self._occurred_at(), name=name, amount=self.custom_amount.value(), unit=unit,
+            energy_kj=energy, meal_category=str(self.meal_combo.currentData()),
+            nutrients=NutrientValues(*(self.nutrient_editors[name].value() for name in NUTRIENT_NAMES)),
+            note=self.note_edit.toPlainText().strip(),
+        )
+
+    def _save(self) -> None:
         if self._record is not None:
+            if not self.replace_source.isChecked():
+                self._save_edit(None)
+                return
+            draft = self._catalog_draft()
+            if draft is None:
+                QMessageBox.warning(self, "请选择项目", "请先选择食品或食谱。")
+                return
             self._save_edit(draft)
             return
         save = self.buttons.button(QDialogButtonBox.StandardButton.Save)
         if self.changed or not save.isEnabled():
             return
+        entry = self._entry_draft()
+        if entry is None:
+            if self.custom_entry.isChecked():
+                QMessageBox.warning(self, "请填写自定义记录", _CUSTOM_REQUIRED)
+            else:
+                QMessageBox.warning(self, "请选择项目", "请先选择食品或食谱。")
+            return
         save.setEnabled(False)
         try:
-            self._context.record_intake(draft)
+            self._context.record_intake(entry)
         except PostCommitRecalculationError as exc:
+            self.changed = True
             self.recalculation_pending = True
             QMessageBox.warning(self, "饮食已保存，图表待刷新", str(exc))
         except Exception as exc:
             QMessageBox.critical(self, "饮食未保存", f"无法保存这次饮食记录。\n\n{exc}")
             save.setEnabled(True)
             return
-        self.changed = True
+        else:
+            self.changed = True
         self.accept()
 
     def _occurred_at(self):

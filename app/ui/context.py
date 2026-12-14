@@ -15,7 +15,7 @@ from typing import Literal, Protocol, Sequence, runtime_checkable
 
 from app.energy_units import DEFAULT_KJ_PER_KG, EnergyUnit
 from app.intake_edits import CustomIntakeEdit, IntakeSnapshotEdit
-from app.nutrition import DailyNutrition, NutritionContribution
+from app.nutrition import DailyNutrition, IntakePortion, NutrientValues, NutritionContribution
 from app.profile_revisions import ProfilePeriod, RevisionChange, RevisionPreview
 
 
@@ -155,6 +155,20 @@ class IntakeDraft:
     meal_category: str
     note: str | None = ""
     serving_id: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class CustomIntakeDraft:
+    """One occurrence with entered totals for the entire portion."""
+
+    occurred_at: datetime
+    name: str
+    amount: float
+    unit: str
+    energy_kj: float
+    meal_category: str
+    nutrients: NutrientValues = field(default_factory=NutrientValues)
+    note: str | None = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -457,7 +471,9 @@ class UIContext(Protocol):
         query: str = "",
     ) -> Sequence[IntakeSourceDTO]: ...
 
-    def record_intake(self, event: IntakeDraft) -> None: ...
+    def preview_intake(self, event: IntakeDraft | CustomIntakeDraft) -> IntakePortion: ...
+
+    def record_intake(self, event: IntakeDraft | CustomIntakeDraft) -> None: ...
 
     def list_exercise_types(
         self,
@@ -551,6 +567,7 @@ __all__ = [
     "FoodDraft",
     "FoodServingDTO",
     "IntakeDraft",
+    "CustomIntakeDraft",
     "IntakeSection",
     "IntakeSourceDTO",
     "NutritionDTO",

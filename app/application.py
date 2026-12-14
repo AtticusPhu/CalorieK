@@ -16,7 +16,7 @@ from app.color_modes import candle_palette, treemap_palette
 from app.db.database import Database
 from app.db.writer_guard import WriterLease
 from app.energy_units import DEFAULT_KJ_PER_KG, EnergyUnit, format_energy, kcal_to_kj, normalize_energy_unit
-from app.nutrition import DailyNutrition, food_contribution
+from app.nutrition import DailyNutrition, IntakePortion, food_contribution
 from app.paths import database_path, ensure_data_dir, save_data_dir_preference
 from app.profile_revisions import ProfilePeriod, RevisionChange, RevisionPreview
 from app.services.backup_service import BackupService
@@ -33,6 +33,7 @@ from app.timestamps import parse_local_datetime
 from app.ui.context import (
     CandleDTO,
     CandleRange,
+    CustomIntakeDraft,
     DashboardDTO,
     DailyRecordDTO,
     DailyRecordKind,
@@ -347,34 +348,47 @@ class ApplicationContext:
             for row in self.foods.list_foods(query=query or None)
         )
 
-    def record_intake(self, event: IntakeDraft) -> None:
+    def preview_intake(self, event: IntakeDraft | CustomIntakeDraft) -> IntakePortion:
+        """Read the exact portion totals that the save path computes."""
+        if isinstance(event, CustomIntakeDraft):
+            return self.foods.preview_custom_intake(
+                name=event.name, amount=event.amount, unit=event.unit,
+                kj=event.energy_kj, nutrients=event.nutrients,
+            )
+        if event.source_type == "recipe":
+            return self.recipes.preview_recipe_intake(event.source_id, amount=event.amount, unit=event.unit)
+        if event.source_type == "food":
+            return self.foods.preview_food_intake(
+                event.source_id, amount=event.amount, unit=event.unit, serving_id=event.serving_id,
+            )
+        raise ValueError("intake source must be FOOD or RECIPE")
+
+    def record_intake(self, event: IntakeDraft | CustomIntakeDraft) -> None:
         through = max(event.occurred_at.date(), date.today())
-        self._save_intake_source(event)
+        if isinstance(event, CustomIntakeDraft):
+            self.foods.record_custom_intake(
+                name=event.name, amount=event.amount, unit=event.unit, kj=event.energy_kj,
+                protein_g=event.nutrients.protein_g, fiber_g=event.nutrients.fiber_g,
+                fat_g=event.nutrients.fat_g, carbs_g=event.nutrients.carbs_g,
+                occurred_at=event.occurred_at, meal_type=event.meal_category, note=event.note,
+            )
+        else:
+            self._save_intake_source(event)
         self._recalculate_after_save(through)
 
     def _save_intake_source(self, event: IntakeDraft, replace_event_id: int | None = None) -> None:
         if event.source_type not in ("food", "recipe"):
             raise ValueError("replacement source must be FOOD or RECIPE")
         if event.source_type == "recipe":
-            if event.unit == "ratio_percent":
-                self.recipes.record_recipe_intake(
-                    event.source_id,
-                    fraction=event.amount / 100.0,
-                    replace_event_id=replace_event_id,
-                    occurred_at=event.occurred_at,
-                    meal_type=event.meal_category,
-                    note=event.note,
-                )
-            else:
-                self.recipes.record_recipe_intake(
-                    event.source_id,
-                    amount=event.amount,
-                    replace_event_id=replace_event_id,
-                    unit=event.unit,
-                    occurred_at=event.occurred_at,
-                    meal_type=event.meal_category,
-                    note=event.note,
-                )
+            self.recipes.record_recipe_intake(
+                event.source_id,
+                amount=event.amount,
+                unit=event.unit,
+                replace_event_id=replace_event_id,
+                occurred_at=event.occurred_at,
+                meal_type=event.meal_category,
+                note=event.note,
+            )
         else:
             self.foods.record_food_intake(
                 event.source_id,

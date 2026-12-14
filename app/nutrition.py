@@ -57,6 +57,21 @@ class NutritionContribution:
         return (*self.values.as_tuple(), int(self.complete))
 
 
+@dataclass(frozen=True, slots=True)
+class IntakePortion:
+    """The canonical values for one portion, shared by preview and persistence."""
+
+    name: str
+    amount: float
+    unit: str
+    energy_kj: float
+    composition: NutritionContribution
+
+    def __post_init__(self) -> None:
+        if not isfinite(self.energy_kj) or self.energy_kj < 0:
+            raise ValueError("snapshot energy must be finite and non-negative")
+
+
 def food_contribution(food: Mapping[str, Any], consumed_base_amount: float) -> NutritionContribution:
     """Scale the catalogue's per-100 reference in its own g or ml dimension."""
     values = NutrientValues(*(food[name] for name in FOOD_NUTRIENT_FIELDS))

@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import math
+import sqlite3
 from datetime import date, datetime
 from typing import Any
 
 from app.db.database import Database, now_iso, row_to_dict
 from app.intake_edits import CustomIntakeEdit, IntakeSnapshotEdit
 from app.nutrition import (
-    FOOD_NUTRIENT_FIELDS, NUTRIENT_NAMES, NutrientValues, NutritionContribution,
+    FOOD_NUTRIENT_FIELDS, NUTRIENT_NAMES, IntakePortion, NutrientValues, NutritionContribution,
     food_contribution, intake_contribution, optional_nutrient,
 )
 from app.services.fact_dates import set_fact_active, validate_fact_change
@@ -417,18 +418,50 @@ class FoodService:
             if cursor.rowcount != 1:
                 raise LookupError(f"serving {serving_id} does not exist")
 
-    def calculate_nutrition(self, food_id: int, amount: float, *, unit: str | None = None) -> dict[str, Any]:
-        food = self.get_food(food_id, include_inactive=False)
-        if food is None:
+    @staticmethod
+    def _intake_portion(
+        connection: sqlite3.Connection,
+        food_id: int,
+        *,
+        amount: float,
+        unit: str | None,
+        serving_id: int | None,
+    ) -> IntakePortion:
+        row = connection.execute("SELECT * FROM foods WHERE id = ? AND active = 1", (food_id,)).fetchone()
+        if row is None:
             raise LookupError(f"active food {food_id} does not exist")
+        food = dict(row)
         amount_value = _finite_number(amount, "amount", positive=True)
-        unit_value = (unit or food["basis_unit"]).lower()
-        if unit_value != food["basis_unit"]:
-            raise ValueError(f"food {food_id} is measured in {food['basis_unit']}, not {unit_value}")
-        return {
-            "kj": food_energy_kj(food, amount_value),
-            "composition": food_contribution(food, amount_value),
-        }
+        if serving_id is not None:
+            serving = connection.execute(
+                "SELECT * FROM food_servings WHERE id = ? AND food_id = ? AND active = 1",
+                (serving_id, food_id),
+            ).fetchone()
+            if serving is None:
+                raise LookupError(f"serving {serving_id} does not exist for food {food_id}")
+            base_amount = amount_value * float(serving["base_amount"]) / float(serving["serving_amount"])
+            unit_value = str(serving["serving_unit"])
+        else:
+            unit_value = (unit or food["basis_unit"]).lower()
+            if unit_value != food["basis_unit"]:
+                raise ValueError(f"food {food_id} is measured in {food['basis_unit']}, not {unit_value}")
+            base_amount = amount_value
+        return IntakePortion(
+            name=food["name"], amount=amount_value, unit=unit_value,
+            energy_kj=food_energy_kj(food, base_amount), composition=food_contribution(food, base_amount),
+        )
+
+    def preview_food_intake(
+        self, food_id: int, *, amount: float, unit: str | None = None, serving_id: int | None = None,
+    ) -> IntakePortion:
+        with self.db.connection() as connection:
+            connection.execute("PRAGMA query_only = ON")
+            connection.execute("BEGIN")
+            return self._intake_portion(connection, food_id, amount=amount, unit=unit, serving_id=serving_id)
+
+    def calculate_nutrition(self, food_id: int, amount: float, *, unit: str | None = None) -> dict[str, Any]:
+        portion = self.preview_food_intake(food_id, amount=amount, unit=unit)
+        return {"kj": portion.energy_kj, "composition": portion.composition}
 
     def record_food_intake(
         self,
@@ -442,36 +475,11 @@ class FoodService:
         note: str | None = None,
         replace_event_id: int | None = None,
     ) -> int:
-        amount_value = _finite_number(amount, "amount", positive=True)
         with self.db.transaction() as connection:
-            row = connection.execute(
-                "SELECT * FROM foods WHERE id = ? AND active = 1",
-                (food_id,),
-            ).fetchone()
-            if row is None:
-                raise LookupError(f"active food {food_id} does not exist")
-            food = dict(row)
-            if serving_id is not None:
-                serving_row = connection.execute(
-                    "SELECT * FROM food_servings WHERE id = ? AND food_id = ? AND active = 1",
-                    (serving_id, food_id),
-                ).fetchone()
-                if serving_row is None:
-                    raise LookupError(f"serving {serving_id} does not exist for food {food_id}")
-                base_amount = amount_value * float(serving_row["base_amount"]) / float(
-                    serving_row["serving_amount"]
-                )
-                unit_value = str(serving_row["serving_unit"])
-            else:
-                unit_value = (unit or food["basis_unit"]).lower()
-                if unit_value != food["basis_unit"]:
-                    raise ValueError(f"food {food_id} is measured in {food['basis_unit']}, not {unit_value}")
-                base_amount = amount_value
+            portion = self._intake_portion(connection, food_id, amount=amount, unit=unit, serving_id=serving_id)
             return save_source_snapshot(
-                self.db, connection, source_type="FOOD", source_id=food_id,
-                name=food["name"], amount=amount_value, unit=unit_value,
-                energy_kj=food_energy_kj(food, base_amount),
-                composition=food_contribution(food, base_amount), occurred_at=occurred_at,
+                self.db, connection, source_type="FOOD", source_id=food_id, portion=portion,
+                occurred_at=occurred_at,
                 meal_type=normalize_meal_type(meal_type), note=note,
                 replace_event_id=replace_event_id,
             )
@@ -479,6 +487,20 @@ class FoodService:
     # Concise aliases are useful to UI call sites and tests.
     add_intake_event = record_food_intake
     record_intake = record_food_intake
+
+    @staticmethod
+    def preview_custom_intake(
+        *, name: str, amount: float, unit: str, kj: float, nutrients: NutrientValues,
+    ) -> IntakePortion:
+        name_value = name.strip()
+        unit_value = unit.strip()
+        amount_value = _finite_number(amount, "amount", positive=True)
+        if not name_value or not unit_value:
+            raise ValueError("custom intake name and unit must not be empty")
+        return IntakePortion(
+            name=name_value, amount=amount_value, unit=unit_value,
+            energy_kj=_finite_number(kj, "kj"), composition=NutritionContribution.from_values(nutrients),
+        )
 
     def record_custom_intake(
         self,
@@ -495,17 +517,13 @@ class FoodService:
         meal_type: str = "OTHER",
         note: str | None = None,
     ) -> int:
-        name_value = name.strip()
-        unit_value = unit.strip()
-        amount_value = _finite_number(amount, "amount", positive=True)
-        if not name_value or not unit_value:
-            raise ValueError("custom intake name and unit must not be empty")
-        composition = NutritionContribution.from_values(NutrientValues(protein_g, fiber_g, fat_g, carbs_g))
+        portion = self.preview_custom_intake(
+            name=name, amount=amount, unit=unit, kj=kj,
+            nutrients=NutrientValues(protein_g, fiber_g, fat_g, carbs_g),
+        )
         with self.db.transaction() as connection:
             return save_source_snapshot(
-                self.db, connection, source_type="CUSTOM", source_id=None,
-                name=name_value, amount=amount_value, unit=unit_value,
-                energy_kj=_finite_number(kj, "kj"), composition=composition,
+                self.db, connection, source_type="CUSTOM", source_id=None, portion=portion,
                 occurred_at=occurred_at, meal_type=normalize_meal_type(meal_type), note=note,
             )
 

@@ -2,10 +2,9 @@
 
 from datetime import date, datetime
 import sqlite3
-from math import isfinite
 
 from app.db.database import Database, normalize_datetime, now_iso
-from app.nutrition import NUTRIENT_NAMES, NutritionContribution
+from app.nutrition import NUTRIENT_NAMES, IntakePortion
 from app.services.fact_dates import validate_fact_change
 from app.timestamps import preserve_or_normalize_event_update
 
@@ -16,11 +15,7 @@ def save_source_snapshot(
     *,
     source_type: str,
     source_id: int | None,
-    name: str,
-    amount: float,
-    unit: str,
-    energy_kj: float,
-    composition: NutritionContribution,
+    portion: IntakePortion,
     occurred_at: datetime | date | str | None,
     meal_type: str,
     note: str | None,
@@ -40,13 +35,11 @@ def save_source_snapshot(
         )
     else:
         occurred_value, local_date = normalize_datetime(occurred_at)
-    if not isfinite(energy_kj) or energy_kj < 0:
-        raise ValueError("snapshot energy must be finite and non-negative")
     values = dict(
         occurred_at=occurred_value, local_date=local_date, source_type=source_type,
-        source_id=source_id, meal_type=meal_type, name_snapshot=name, amount=amount,
-        unit=unit, kj_snapshot=energy_kj, note=note,
-        **dict(zip((*NUTRIENT_NAMES, "nutrition_complete"), composition.snapshot_values(), strict=True)),
+        source_id=source_id, meal_type=meal_type, name_snapshot=portion.name, amount=portion.amount,
+        unit=portion.unit, kj_snapshot=portion.energy_kj, note=note,
+        **dict(zip((*NUTRIENT_NAMES, "nutrition_complete"), portion.composition.snapshot_values(), strict=True)),
     )
     if old is not None and all(old[field] == value for field, value in values.items()):
         return int(old["id"])

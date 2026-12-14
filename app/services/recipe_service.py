@@ -9,7 +9,7 @@ from datetime import date, datetime
 from typing import Any
 
 from app.db.database import Database, now_iso
-from app.nutrition import aggregate_contributions, food_contribution
+from app.nutrition import IntakePortion, aggregate_contributions, food_contribution
 from app.services.food_service import food_energy_kj, normalize_meal_type
 from app.services.intake_snapshot import save_source_snapshot
 
@@ -295,6 +295,50 @@ class RecipeService:
 
     preview_recipe = calculate_items
 
+    def _intake_portion(
+        self, connection: sqlite3.Connection, recipe_id: int, *,
+        amount: float | None, unit: str | None, fraction: float | None = None,
+    ) -> IntakePortion:
+        if amount is not None and fraction is not None:
+            raise ValueError("specify consumed grams or recipe fraction, not both")
+        recipe = connection.execute(
+            "SELECT name FROM recipes WHERE id = ? AND active = 1", (recipe_id,),
+        ).fetchone()
+        if recipe is None:
+            raise LookupError(f"active recipe {recipe_id} does not exist")
+        totals = self._calculate_with_connection(connection, recipe_id)
+
+        if fraction is not None:
+            amount, unit = fraction, "recipe"
+        elif amount is None:
+            amount, unit = 1.0, "recipe"
+        elif unit == "ratio_percent":
+            amount, unit = float(amount) / 100.0, "recipe"
+
+        event_amount = float(amount)
+        if unit == "recipe":
+            ratio, event_unit = event_amount, unit
+        else:
+            expected_unit = totals["normalization_unit"]
+            if expected_unit is None:
+                raise ValueError("mixed g/ml recipes can only be recorded as a recipe fraction")
+            event_unit = (unit or expected_unit).lower()
+            if event_unit != expected_unit:
+                raise ValueError(f"recipe is measured in {expected_unit}, not {event_unit}")
+            ratio = event_amount / totals["total_amount"]
+        if not math.isfinite(ratio) or not math.isfinite(event_amount) or ratio <= 0 or event_amount <= 0:
+            raise ValueError("consumed amount or fraction must be finite and positive")
+        return IntakePortion(
+            name=str(recipe["name"]), amount=event_amount, unit=event_unit,
+            energy_kj=totals["kj"] * ratio, composition=totals["composition"].scaled(ratio),
+        )
+
+    def preview_recipe_intake(self, recipe_id: int, *, amount: float, unit: str) -> IntakePortion:
+        with self.db.connection() as connection:
+            connection.execute("PRAGMA query_only = ON")
+            connection.execute("BEGIN")
+            return self._intake_portion(connection, recipe_id, amount=amount, unit=unit)
+
     def record_recipe_intake(
         self,
         recipe_id: int,
@@ -310,39 +354,13 @@ class RecipeService:
     ) -> int:
         supplied_amount = amount_g if amount_g is not None else amount
         supplied_unit = "g" if amount_g is not None else unit
-        if supplied_amount is not None and fraction is not None:
-            raise ValueError("specify consumed grams or recipe fraction, not both")
         with self.db.transaction() as connection:
-            recipe_row = connection.execute(
-                "SELECT * FROM recipes WHERE id = ? AND active = 1", (recipe_id,)
-            ).fetchone()
-            if recipe_row is None:
-                raise LookupError(f"active recipe {recipe_id} does not exist")
-            totals = self._calculate_with_connection(connection, recipe_id)
-            recipe_name = str(recipe_row["name"])
-
-            if supplied_amount is None and fraction is None:
-                fraction = 1.0
-            if fraction is not None:
-                ratio = float(fraction)
-                event_amount = ratio
-                event_unit = "recipe"
-            else:
-                event_amount = float(supplied_amount)
-                expected_unit = totals["normalization_unit"]
-                if expected_unit is None:
-                    raise ValueError("mixed g/ml recipes can only be recorded as a recipe fraction")
-                event_unit = (supplied_unit or expected_unit).lower()
-                if event_unit != expected_unit:
-                    raise ValueError(f"recipe is measured in {expected_unit}, not {event_unit}")
-                ratio = event_amount / totals["total_amount"]
-            if not math.isfinite(ratio) or not math.isfinite(event_amount) or ratio <= 0 or event_amount <= 0:
-                raise ValueError("consumed amount or fraction must be finite and positive")
+            portion = self._intake_portion(
+                connection, recipe_id, amount=supplied_amount, unit=supplied_unit, fraction=fraction,
+            )
             return save_source_snapshot(
-                self.db, connection, source_type="RECIPE", source_id=recipe_id,
-                name=recipe_name, amount=event_amount, unit=event_unit,
-                energy_kj=totals["kj"] * ratio,
-                composition=totals["composition"].scaled(ratio), occurred_at=occurred_at,
+                self.db, connection, source_type="RECIPE", source_id=recipe_id, portion=portion,
+                occurred_at=occurred_at,
                 meal_type=normalize_meal_type(meal_type), note=note,
                 replace_event_id=replace_event_id,
             )
