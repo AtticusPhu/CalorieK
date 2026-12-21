@@ -102,7 +102,7 @@ class FoodDialog(QDialog):
         self.tabs = QTabWidget()
         self.tabs.setAccessibleName("饮食来源")
         self.lists: list[QListWidget] = []
-        for section_label in ("最近使用", "收藏食品", "我的食谱"):
+        for section_label in ("最近使用", "收藏", "我的食谱"):
             widget = self._new_source_list()
             self.lists.append(widget)
             self.tabs.addTab(widget, section_label)
@@ -111,25 +111,27 @@ class FoodDialog(QDialog):
         search_layout = QVBoxLayout(search_page)
         search_layout.setContentsMargins(10, 10, 10, 10)
         self.search_edit = QLineEdit()
-        self.search_edit.setPlaceholderText("输入食品名称或品牌")
+        self.search_edit.setPlaceholderText("输入食品、品牌或食谱名称")
         self.search_edit.setClearButtonEnabled(True)
-        self.search_edit.setAccessibleName("搜索食品")
+        self.search_edit.setAccessibleName("搜索食品和食谱")
         search_list = self._new_source_list()
         self.lists.append(search_list)
         search_layout.addWidget(self.search_edit)
         search_layout.addWidget(search_list, 1)
-        self.tabs.addTab(search_page, "搜索食物")
+        self.tabs.addTab(search_page, "搜索食品 / 食谱")
         self.tabs.currentChanged.connect(self._tab_changed)
 
         self._search_timer = QTimer(self)
         self._search_timer.setSingleShot(True)
         self._search_timer.setInterval(220)
         self._search_timer.timeout.connect(self._refresh_search)
-        self.search_edit.textChanged.connect(lambda _text: self._search_timer.start())
+        self.search_edit.textChanged.connect(self._search_changed)
+        self.finished.connect(self._search_timer.stop)
 
         form = self._entry_form = QFormLayout()
         form.setVerticalSpacing(11)
         self.selected_label = QLabel("请先选择食品或食谱")
+        self.selected_label.setTextFormat(Qt.TextFormat.PlainText)
         self.selected_label.setObjectName("muted")
         self.selected_label.setWordWrap(True)
         form.addRow("项目 *", self.selected_label)
@@ -323,8 +325,12 @@ class FoodDialog(QDialog):
         try:
             portion = self._context.preview_intake(draft)
         except Exception as exc:
+            if not custom:
+                self.buttons.button(QDialogButtonBox.StandardButton.Save).setEnabled(False)
             self.nutrition_label.setText(f"暂时无法预览本次份量。\n{exc}")
             return
+        if not custom:
+            self.buttons.button(QDialogButtonBox.StandardButton.Save).setEnabled(True)
         unit = self.snapshot_energy.display_unit if custom else self._energy_unit
         self.nutrition_label.setText(
             "本次份量合计  ·  " + _nutrition_summary(portion.energy_kj, portion.composition, unit),
@@ -394,14 +400,18 @@ class FoodDialog(QDialog):
     def _new_source_list(self) -> QListWidget:
         widget = QListWidget()
         widget.setAlternatingRowColors(True)
-        widget.currentItemChanged.connect(self._selection_changed)
+        widget.itemSelectionChanged.connect(lambda: self._source_list_changed(widget))
         widget.itemDoubleClicked.connect(lambda _item: self.amount_spin.setFocus())
         return widget
+
+    def _source_list_changed(self, widget: QListWidget) -> None:
+        if widget is self.lists[self.tabs.currentIndex()]:
+            selected = widget.selectedItems()
+            self._selection_changed(selected[0] if selected else None)
 
     def _load_initial_sections(self) -> None:
         for index, section in enumerate(self._SECTIONS[:3]):
             self._fill_list(self.lists[index], section)
-        self._fill_list(self.lists[3], "search", "")
         if self.lists[0].count() and self.lists[0].item(0).data(Qt.ItemDataRole.UserRole):
             self.lists[0].setCurrentRow(0)
 
@@ -423,22 +433,38 @@ class FoodDialog(QDialog):
             return
         for source in sources:
             detail = f"  {source.detail}" if source.detail else ""
-            item = QListWidgetItem(f"{source.name}{detail}")
+            kind = "食谱" if source.source_type == "recipe" else "食品"
+            item = QListWidgetItem(f"【{kind}】{source.name}{detail}")
             item.setData(Qt.ItemDataRole.UserRole, source)
-            item.setToolTip(f"{source.name}\n{source.detail}".strip())
+            item.setToolTip(f"【{kind}】{source.name}\n{source.detail}".strip())
             widget.addItem(item)
 
+    def _search_changed(self) -> None:
+        # Drop the old result immediately, including the interval before the debounced read.
+        self.lists[3].clear()
+        if self.tabs.currentIndex() == 3:
+            self._selection_changed(None)
+            self._search_timer.start()
+
     def _refresh_search(self) -> None:
+        self._search_timer.stop()
+        if self.tabs.currentIndex() != 3:
+            return
+        self._selection_changed(None)
         self._fill_list(self.lists[3], "search", self.search_edit.text().strip())
 
     def _tab_changed(self, index: int) -> None:
+        self._search_timer.stop()
         if index == 3:
             self.search_edit.setFocus()
+            self._refresh_search()
+            return
         widget = self.lists[index]
-        if widget.currentItem() is None and widget.count() and widget.item(0).data(Qt.ItemDataRole.UserRole):
+        if (self._record is None and widget.currentItem() is None and widget.count()
+                and widget.item(0).data(Qt.ItemDataRole.UserRole)):
             widget.setCurrentRow(0)
         else:
-            self._selection_changed(widget.currentItem())
+            self._source_list_changed(widget)
 
     def _selection_changed(self, item: QListWidgetItem | None, *_args: object) -> None:
         if self._record is not None and not self.replace_source.isChecked():
@@ -517,7 +543,9 @@ class FoodDialog(QDialog):
 
     def _catalog_draft(self) -> IntakeDraft | None:
         choice = self.unit_combo.currentData()
-        if self._selected is None or choice is None:
+        item = self.lists[self.tabs.currentIndex()].currentItem()
+        if (self._selected is None or choice is None or item is None or not item.isSelected()
+                or item.data(Qt.ItemDataRole.UserRole) != self._selected):
             return None
         serving = choice if isinstance(choice, FoodServingDTO) else None
         return IntakeDraft(

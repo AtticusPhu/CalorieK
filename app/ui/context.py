@@ -11,7 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import date, datetime, time
 from pathlib import Path
-from typing import Literal, Protocol, Sequence, runtime_checkable
+from typing import Literal, Mapping, Protocol, Sequence, runtime_checkable
 
 from app.energy_units import DEFAULT_KJ_PER_KG, EnergyUnit
 from app.intake_edits import CustomIntakeEdit, IntakeSnapshotEdit
@@ -22,8 +22,10 @@ from app.profile_revisions import ProfilePeriod, RevisionChange, RevisionPreview
 ColorMode = Literal["china", "international"]
 TreemapColorMode = Literal["intake_red", "intake_green"]
 AnchorMode = Literal["AUTO", "OPEN", "CLOSE"]
+WEIGHT_ENTRY_RANGE_KG = (20.0, 500.0)
 DailyRecordKind = Literal["intake", "exercise", "weight"]
 IntakeSection = Literal["recent", "favorites", "recipes", "search"]
+MealCopyMode = Literal["snapshot", "catalog"]
 ExerciseSection = Literal["recent", "favorites", "all"]
 FoodBasisUnit = Literal["g", "ml"]
 
@@ -169,6 +171,27 @@ class CustomIntakeDraft:
     meal_category: str
     nutrients: NutrientValues = field(default_factory=NutrientValues)
     note: str | None = ""
+
+
+@dataclass(frozen=True, slots=True)
+class MealCopyItem:
+    record_id: int
+    original_time: str
+    source_type: str
+    source_id: int | None
+    meal_type: str
+    note: str | None
+    original: IntakePortion
+    portion: IntakePortion
+    serving_id: int | None
+
+
+@dataclass(frozen=True, slots=True)
+class MealCopyPreview:
+    source_day: date
+    target: datetime
+    mode: MealCopyMode
+    items: tuple[MealCopyItem, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -475,6 +498,17 @@ class UIContext(Protocol):
 
     def record_intake(self, event: IntakeDraft | CustomIntakeDraft) -> None: ...
 
+    def get_food_intake_source(self, food_id: int) -> IntakeSourceDTO: ...
+
+    def preview_meal_copy(
+        self, record_ids: Sequence[int], *, source_day: date, target: datetime,
+        mode: MealCopyMode = "snapshot", serving_ids: Mapping[int, int] | None = None,
+    ) -> MealCopyPreview: ...
+
+    def save_meal_copy(self, preview: MealCopyPreview) -> tuple[int, ...]: ...
+
+    def discard_meal_copy(self, preview: MealCopyPreview) -> None: ...
+
     def list_exercise_types(
         self,
         section: ExerciseSection,
@@ -491,6 +525,8 @@ class UIContext(Protocol):
     def save_exercise_type(self, exercise: ExerciseTypeDraft) -> ExerciseTypeDTO: ...
 
     def set_exercise_type_active(self, exercise_type_id: int, active: bool) -> None: ...
+
+    def latest_actual_weight(self, as_of: datetime) -> float | None: ...
 
     def record_weight(self, measurement: WeightDraft) -> None: ...
 

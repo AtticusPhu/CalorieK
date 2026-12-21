@@ -183,6 +183,7 @@ class WeightService:
         *,
         as_of: datetime | date | str | None = None,
         include_inactive: bool = False,
+        weight_range: tuple[float, float] | None = None,
     ) -> dict[str, Any] | None:
         """Return the latest actual measurement, optionally at/before a point."""
 
@@ -200,6 +201,9 @@ class WeightService:
                 # Comparisons retain historical fractional seconds even though
                 # new fact writes intentionally keep existing second precision.
                 parameters.append(parse_local_datetime(as_of).isoformat())
+        if weight_range is not None:
+            clauses.append("weight_kg BETWEEN ? AND ?")
+            parameters.extend(weight_range)
         if not include_inactive:
             clauses.append("active = 1")
         where = f" WHERE {' AND '.join(clauses)}" if clauses else ""

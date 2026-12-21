@@ -261,14 +261,14 @@ class RecipeService:
 
     @staticmethod
     def _calculate_with_connection(
-        connection: sqlite3.Connection, recipe_id: int
+        connection: sqlite3.Connection, recipe_id: int, *, for_intake: bool = False,
     ) -> dict[str, Any]:
         if connection.execute("SELECT 1 FROM recipes WHERE id = ?", (recipe_id,)).fetchone() is None:
             raise LookupError(f"recipe {recipe_id} does not exist")
         rows = connection.execute(
             """
             SELECT f.*, ri.amount AS recipe_amount, ri.unit AS recipe_unit
-            FROM recipe_items ri JOIN foods f ON f.id = ri.food_id
+            FROM recipe_items ri LEFT JOIN foods f ON f.id = ri.food_id
             WHERE ri.recipe_id = ? AND ri.active = 1
             ORDER BY ri.id
             """,
@@ -276,13 +276,15 @@ class RecipeService:
         ).fetchall()
         if not rows:
             raise ValueError(f"recipe {recipe_id} has no active items")
+        if any(row["id"] is None or (for_intake and not row["active"]) for row in rows):
+            raise LookupError("食谱包含失效的食品，请先修改食谱或使用原记录快照")
         return RecipeService._totals(
             (dict(row), float(row["recipe_amount"]), str(row["recipe_unit"])) for row in rows
         )
 
-    def calculate_nutrition(self, recipe_id: int) -> dict[str, Any]:
+    def calculate_nutrition(self, recipe_id: int, *, for_intake: bool = False) -> dict[str, Any]:
         with self.db.connection() as connection:
-            return self._calculate_with_connection(connection, recipe_id)
+            return self._calculate_with_connection(connection, recipe_id, for_intake=for_intake)
 
     calculate_recipe = calculate_nutrition
 
@@ -295,7 +297,7 @@ class RecipeService:
 
     preview_recipe = calculate_items
 
-    def _intake_portion(
+    def resolve_intake_portion(
         self, connection: sqlite3.Connection, recipe_id: int, *,
         amount: float | None, unit: str | None, fraction: float | None = None,
     ) -> IntakePortion:
@@ -306,7 +308,9 @@ class RecipeService:
         ).fetchone()
         if recipe is None:
             raise LookupError(f"active recipe {recipe_id} does not exist")
-        totals = self._calculate_with_connection(connection, recipe_id)
+        if not recipe["name"].strip():
+            raise ValueError("食谱缺少有效名称")
+        totals = self._calculate_with_connection(connection, recipe_id, for_intake=True)
 
         if fraction is not None:
             amount, unit = fraction, "recipe"
@@ -337,7 +341,7 @@ class RecipeService:
         with self.db.connection() as connection:
             connection.execute("PRAGMA query_only = ON")
             connection.execute("BEGIN")
-            return self._intake_portion(connection, recipe_id, amount=amount, unit=unit)
+            return self.resolve_intake_portion(connection, recipe_id, amount=amount, unit=unit)
 
     def record_recipe_intake(
         self,
@@ -355,7 +359,7 @@ class RecipeService:
         supplied_amount = amount_g if amount_g is not None else amount
         supplied_unit = "g" if amount_g is not None else unit
         with self.db.transaction() as connection:
-            portion = self._intake_portion(
+            portion = self.resolve_intake_portion(
                 connection, recipe_id, amount=supplied_amount, unit=supplied_unit, fraction=fraction,
             )
             return save_source_snapshot(

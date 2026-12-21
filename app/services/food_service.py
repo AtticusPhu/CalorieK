@@ -419,7 +419,7 @@ class FoodService:
                 raise LookupError(f"serving {serving_id} does not exist")
 
     @staticmethod
-    def _intake_portion(
+    def resolve_intake_portion(
         connection: sqlite3.Connection,
         food_id: int,
         *,
@@ -431,6 +431,9 @@ class FoodService:
         if row is None:
             raise LookupError(f"active food {food_id} does not exist")
         food = dict(row)
+        if not food["name"].strip() or food["basis_unit"] not in ("g", "ml"):
+            raise ValueError("食品缺少有效名称或计量单位")
+        _finite_number(food["basis_amount"], "basis_amount", positive=True)
         amount_value = _finite_number(amount, "amount", positive=True)
         if serving_id is not None:
             serving = connection.execute(
@@ -439,8 +442,11 @@ class FoodService:
             ).fetchone()
             if serving is None:
                 raise LookupError(f"serving {serving_id} does not exist for food {food_id}")
-            base_amount = amount_value * float(serving["base_amount"]) / float(serving["serving_amount"])
             unit_value = str(serving["serving_unit"])
+            if not unit_value.strip() or (unit is not None and unit != unit_value):
+                raise ValueError("所选份量单位已变化，请重新选择")
+            base_amount = amount_value * _finite_number(serving["base_amount"], "base_amount", positive=True)
+            base_amount /= _finite_number(serving["serving_amount"], "serving_amount", positive=True)
         else:
             unit_value = (unit or food["basis_unit"]).lower()
             if unit_value != food["basis_unit"]:
@@ -457,7 +463,7 @@ class FoodService:
         with self.db.connection() as connection:
             connection.execute("PRAGMA query_only = ON")
             connection.execute("BEGIN")
-            return self._intake_portion(connection, food_id, amount=amount, unit=unit, serving_id=serving_id)
+            return self.resolve_intake_portion(connection, food_id, amount=amount, unit=unit, serving_id=serving_id)
 
     def calculate_nutrition(self, food_id: int, amount: float, *, unit: str | None = None) -> dict[str, Any]:
         portion = self.preview_food_intake(food_id, amount=amount, unit=unit)
@@ -476,7 +482,7 @@ class FoodService:
         replace_event_id: int | None = None,
     ) -> int:
         with self.db.transaction() as connection:
-            portion = self._intake_portion(connection, food_id, amount=amount, unit=unit, serving_id=serving_id)
+            portion = self.resolve_intake_portion(connection, food_id, amount=amount, unit=unit, serving_id=serving_id)
             return save_source_snapshot(
                 self.db, connection, source_type="FOOD", source_id=food_id, portion=portion,
                 occurred_at=occurred_at,

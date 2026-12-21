@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
-from PySide6.QtCore import QTimer, Qt
+from PySide6.QtCore import QDateTime, QTimer, Qt
 from PySide6.QtGui import QCloseEvent, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
@@ -78,6 +78,13 @@ class MainWindow(QMainWindow):
         self._context = context
         self._ensure_profile_on_show = ensure_profile_on_show
         self._bootstrapped = False
+        self._day_timer = QTimer(self)
+        self._day_timer.setSingleShot(True)
+        self._day_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._day_timer.timeout.connect(self._check_local_day)
+        if application is not None:
+            application.applicationStateChanged.connect(self._application_state_changed)
+            application.aboutToQuit.connect(self._day_timer.stop)
         self._page_indexes: dict[str, int] = {}
         self._nav_buttons: dict[str, QPushButton] = {}
 
@@ -255,7 +262,7 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage("设置已保存。", 5000)
 
     def _bootstrap(self) -> None:
-        if self._bootstrapped:
+        if self._bootstrapped or not self.isVisible():
             return
         if self._ensure_profile_on_show and not self.ensure_profile():
             self.close()
@@ -263,15 +270,40 @@ class MainWindow(QMainWindow):
         self._bootstrapped = True
         if not self.dashboard_page.is_loaded:
             self.dashboard_page.refresh()
+        self._schedule_day_check()
+
+    def _schedule_day_check(self) -> None:
+        if not self.isVisible():
+            return
+        now = QDateTime.currentDateTime()
+        # Local days need not last 24 hours. Recheck the clock cheaply even if
+        # the OS changes time zone or resumes without an activation signal.
+        remaining = now.msecsTo(now.date().addDays(1).startOfDay())
+        self._day_timer.start(max(1000, min(remaining, 30 * 60 * 1000)))
+
+    def _application_state_changed(self, state: Qt.ApplicationState) -> None:
+        if state == Qt.ApplicationState.ApplicationActive:
+            self._check_local_day()
+
+    def _check_local_day(self) -> None:
+        if not self._bootstrapped or not self.isVisible():
+            return
+        try:
+            self.dashboard_page.refresh_if_new_day()
+        finally:
+            self._schedule_day_check()
 
     def showEvent(self, event) -> None:  # type: ignore[no-untyped-def]
         super().showEvent(event)
         if not self._bootstrapped:
             QTimer.singleShot(0, self._bootstrap)
+        else:
+            self._check_local_day()
 
     def closeEvent(self, event: QCloseEvent) -> None:
         # Writes are committed by the context before dialogs accept, so there is
         # no hidden pending state to discard at application shutdown.
+        self._day_timer.stop()
         event.accept()
 
 

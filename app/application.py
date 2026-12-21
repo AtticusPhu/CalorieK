@@ -10,7 +10,7 @@ from pathlib import Path
 import sqlite3
 from stat import S_ISREG
 from tempfile import TemporaryDirectory
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 from app.color_modes import candle_palette, treemap_palette
 from app.db.database import Database
@@ -25,6 +25,7 @@ from app.services.exercise_service import ExerciseService
 from app.services.fact_dates import cached_calculation_horizon, validate_fact_change
 from app.services.food_service import FoodService, food_energy_kj
 from app.services.historical_query_service import HistoricalQueryService
+from app.services.meal_copy import MealCopyService
 from app.services.nutrition_service import NutritionService
 from app.services.profile_service import ProfileService
 from app.services.recipe_service import RecipeService
@@ -53,6 +54,9 @@ from app.ui.context import (
     IntakeDraft,
     IntakeSection,
     IntakeSourceDTO,
+    MealCopyMode,
+    MealCopyPreview,
+    WEIGHT_ENTRY_RANGE_KG,
     NutritionDTO,
     ProfileDraft,
     RecipeDetailDTO,
@@ -143,6 +147,7 @@ class ApplicationContext:
         self.profile = ProfileService(self.database)
         self.foods = FoodService(self.database)
         self.recipes = RecipeService(self.database)
+        self.meal_copy = MealCopyService(self.database, self.foods, self.recipes)
         self.nutrition = NutritionService(self.database)
         self.exercises = ExerciseService(self.database)
         self.daily = DailyMetricsService(self.database)
@@ -239,6 +244,8 @@ class ApplicationContext:
 
     def _intake_source_from_food(self, row: dict) -> IntakeSourceDTO:
         amount = float(row.get("default_serving") or row["basis_amount"])
+        if row["basis_unit"] not in ("g", "ml") or not isfinite(amount) or amount <= 0:
+            raise ValueError("食品份量或单位无效")
         servings = tuple(
             FoodServingDTO(
                 serving_id=int(serving["id"]),
@@ -265,7 +272,7 @@ class ApplicationContext:
         )
 
     def _intake_source_from_recipe(self, row: dict) -> IntakeSourceDTO:
-        nutrition = self.recipes.calculate_nutrition(int(row["id"]))
+        nutrition = self.recipes.calculate_nutrition(int(row["id"]), for_intake=True)
         normalization_unit = nutrition.get("normalization_unit")
         if normalization_unit == "g":
             amount_detail = f"总重 {nutrition['total_weight_g']:.2f} g"
@@ -297,56 +304,63 @@ class ApplicationContext:
     def list_intake_sources(
         self, section: IntakeSection, query: str = ""
     ) -> Sequence[IntakeSourceDTO]:
-        if section == "recipes":
-            return tuple(
-                self._intake_source_from_recipe(row)
-                for row in self.recipes.list_recipes()
-                if not query or query.lower() in str(row["name"]).lower()
-            )
-        if section == "favorites":
-            foods = self.foods.list_foods(favorites_only=True, query=query or None)
-            recipes = self.recipes.list_recipes(favorites_only=True)
-            return tuple(
-                [self._intake_source_from_food(row) for row in foods]
-                + [
-                    self._intake_source_from_recipe(row)
-                    for row in recipes
-                    if not query or query.lower() in str(row["name"]).lower()
-                ]
-            )
+        needle = query.strip().casefold()
+        result: list[IntakeSourceDTO] = []
+
+        def add(kind: str, row: dict | None) -> None:
+            if not row or not row["name"].strip():
+                return
+            if needle and needle not in row["name"].casefold() and needle not in (row.get("brand") or "").casefold():
+                return
+            try:
+                source = (self._intake_source_from_food(row) if kind == "FOOD"
+                          else self._intake_source_from_recipe(row))
+            except (LookupError, ValueError, ArithmeticError):
+                # An unavailable ingredient or invalid portion only excludes its own source.
+                return
+            result.append(source)
+
         if section == "recent":
             with self.database.connection() as connection:
                 rows = connection.execute(
                     """
                     SELECT source_type, source_id, MAX(occurred_at COLLATE CALORIEK_LOCAL) AS last_used
                     FROM intake_events
-                    WHERE active = 1 AND source_id IS NOT NULL
+                    WHERE active = 1 AND source_type IN ('FOOD', 'RECIPE') AND source_id IS NOT NULL
                     GROUP BY source_type, source_id
                     ORDER BY last_used COLLATE CALORIEK_LOCAL DESC, source_type, source_id DESC LIMIT 20
                     """
                 ).fetchall()
-            result: list[IntakeSourceDTO] = []
             for row in rows:
-                if row["source_type"] == "FOOD":
-                    food = self.foods.get_food(int(row["source_id"]), include_inactive=False)
-                    if food is not None:
-                        result.append(self._intake_source_from_food(food))
-                elif row["source_type"] == "RECIPE":
-                    recipe = self.recipes.get_recipe(
-                        int(row["source_id"]), include_inactive=False
-                    )
-                    if recipe is not None:
-                        result.append(self._intake_source_from_recipe(recipe))
-            if result:
-                return tuple(result)
-            return tuple(
-                self._intake_source_from_food(row)
-                for row in self.foods.list_foods()[:12]
-            )
-        return tuple(
-            self._intake_source_from_food(row)
-            for row in self.foods.list_foods(query=query or None)
-        )
+                lookup = self.foods.get_food if row["source_type"] == "FOOD" else self.recipes.get_recipe
+                add(row["source_type"], lookup(row["source_id"], include_inactive=False))
+            if not result:
+                for food in self.foods.list_foods():
+                    add("FOOD", food)
+                    if len(result) == 12:
+                        break
+            return tuple(result)
+
+        favorite = section == "favorites"
+        if section != "recipes":
+            for food in self.foods.list_foods(favorites_only=favorite):
+                add("FOOD", food)
+        for recipe in self.recipes.list_recipes(favorites_only=favorite):
+            add("RECIPE", recipe)
+        return tuple(sorted(result, key=lambda item: (not item.favorite, item.name.casefold(), item.source_type)))
+
+    def get_food_intake_source(self, food_id: int) -> IntakeSourceDTO:
+        row = self.foods.get_food(food_id, include_inactive=False)
+        if row is None:
+            raise LookupError("原食品已停用或不存在，可按原快照复制")
+        return self._intake_source_from_food(row)
+
+    @staticmethod
+    def _validate_catalog_entry(event: IntakeDraft) -> None:
+        if event.source_type not in ("food", "recipe") or not event.unit.strip():
+            raise ValueError("请选择有效的食品或食谱及单位")
+        if event.source_type == "recipe" and event.serving_id is not None:
+            raise ValueError("食谱不能使用食品的命名份量")
 
     def preview_intake(self, event: IntakeDraft | CustomIntakeDraft) -> IntakePortion:
         """Read the exact portion totals that the save path computes."""
@@ -355,13 +369,12 @@ class ApplicationContext:
                 name=event.name, amount=event.amount, unit=event.unit,
                 kj=event.energy_kj, nutrients=event.nutrients,
             )
+        self._validate_catalog_entry(event)
         if event.source_type == "recipe":
             return self.recipes.preview_recipe_intake(event.source_id, amount=event.amount, unit=event.unit)
-        if event.source_type == "food":
-            return self.foods.preview_food_intake(
-                event.source_id, amount=event.amount, unit=event.unit, serving_id=event.serving_id,
-            )
-        raise ValueError("intake source must be FOOD or RECIPE")
+        return self.foods.preview_food_intake(
+            event.source_id, amount=event.amount, unit=event.unit, serving_id=event.serving_id,
+        )
 
     def record_intake(self, event: IntakeDraft | CustomIntakeDraft) -> None:
         through = max(event.occurred_at.date(), date.today())
@@ -376,9 +389,25 @@ class ApplicationContext:
             self._save_intake_source(event)
         self._recalculate_after_save(through)
 
+    def preview_meal_copy(
+        self, record_ids: Sequence[int], *, source_day: date, target: datetime,
+        mode: MealCopyMode = "snapshot", serving_ids: Mapping[int, int] | None = None,
+    ) -> MealCopyPreview:
+        return self.meal_copy.preview(
+            record_ids, source_day=source_day, target=target, mode=mode, serving_ids=serving_ids,
+        )
+
+    def save_meal_copy(self, preview: MealCopyPreview) -> tuple[int, ...]:
+        through = max(date.today(), preview.target.date())
+        created = self.meal_copy.save(preview)
+        self._recalculate_after_save(through)
+        return created
+
+    def discard_meal_copy(self, preview: MealCopyPreview) -> None:
+        self.meal_copy.discard(preview)
+
     def _save_intake_source(self, event: IntakeDraft, replace_event_id: int | None = None) -> None:
-        if event.source_type not in ("food", "recipe"):
-            raise ValueError("replacement source must be FOOD or RECIPE")
+        self._validate_catalog_entry(event)
         if event.source_type == "recipe":
             self.recipes.record_recipe_intake(
                 event.source_id,
@@ -582,6 +611,15 @@ class ApplicationContext:
             self.exercises.restore_exercise_type(exercise_type_id)
         else:
             self.exercises.soft_delete_exercise_type(exercise_type_id)
+
+    def latest_actual_weight(self, as_of: datetime) -> float | None:
+        """A new entry can use only a real reading available by the selected local clock."""
+        from app.services.weight_service import WeightService
+
+        row = WeightService(self.database).latest_measurement(
+            as_of=min(parse_local_datetime(as_of), datetime.now()), weight_range=WEIGHT_ENTRY_RANGE_KG,
+        )
+        return float(row["weight_kg"]) if row is not None else None
 
     def record_weight(self, measurement: WeightDraft) -> None:
         # Import lazily so a partially migrated older source checkout can still
@@ -951,6 +989,7 @@ class ApplicationContext:
 
     def restore_data(self, backup_file: Path) -> None:
         self.backups.restore_backup(backup_file)
+        self.meal_copy.discard()  # A restored file can reuse the same intake IDs.
         self._pending_recalculation_through = None
         self.database.initialize(seed_foods=False)
         self.daily.refresh_model_settings()

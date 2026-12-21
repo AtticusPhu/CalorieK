@@ -166,6 +166,10 @@ class CandlestickChart(QWidget):
         self._data: tuple[CandlePoint, ...] = ()
         self._by_offset: dict[int, CandlePoint] = {}
         self._bounds: tuple[date, date] | None = None
+        self._selected_date: date | None = None
+        self._selection_line = None
+        self._fitted_x: tuple[float, float] | None = None
+        self._fitted_y: tuple[float, float] | None = None
         self._color_mode: ColorMode = "china"
         self._display_unit: EnergyUnit = "kj"
 
@@ -206,6 +210,11 @@ class CandlestickChart(QWidget):
 
         self._candles = _CandlestickGraphicsItem()
         self._plot.addItem(self._candles)
+        self._selection_line = pg.InfiniteLine(
+            angle=90, movable=False, pen=pg.mkPen("#2563EB", width=2, style=Qt.PenStyle.DashLine),
+        )
+        self._selection_line.hide()
+        self._plot.addItem(self._selection_line, ignoreBounds=True)
         self._v_line = pg.InfiniteLine(angle=90, movable=False, pen=pg.mkPen("#64748B"))
         self._h_line = pg.InfiniteLine(angle=0, movable=False, pen=pg.mkPen("#64748B"))
         self._v_line.hide()
@@ -238,20 +247,114 @@ class CandlestickChart(QWidget):
             self._by_offset, QColor(up_hex), QColor(down_hex), QColor(flat_hex)
         )
 
-    def set_data(self, data: Sequence[CandlePoint], *, bounds: tuple[date, date] | None = None) -> None:
+    def set_data(
+        self, data: Sequence[CandlePoint], *, bounds: tuple[date, date] | None = None, fit: bool = False,
+    ) -> None:
         points = tuple(data)
         if points and bounds is None:
             bounds = (points[0].local_date, points[-1].local_date)
         changed = points != self._data
         if not changed and bounds == self._bounds:
+            if fit:
+                self.fit_view()
             self._update_accessibility()
             return
+        # Capture before repaint. X is measured in days relative to the first
+        # available candle, which can move even when the requested dates do not.
+        old_bounds = self._bounds
+        viewport = None
+        if (not fit and self._plot is not None and self._data and points
+                and old_bounds and bounds and old_bounds[0] <= bounds[1] and bounds[0] <= old_bounds[1]):
+            (left, right), (bottom, top) = self._plot.viewRange()
+            shift = (self._data[0].local_date - points[0].local_date).days
+            # Following is reserved for a fitted axis. A zoomed view ending
+            # at the latest day is still an explicit historical position.
+            if (left, right) != self._fitted_x:
+                self._fitted_x = None
+            if (bottom, top) != self._fitted_y:
+                self._fitted_y = None
+            viewport = ((left + shift, right + shift), (bottom, top))
         self._bounds = bounds
         if changed:
             self._data = points
             # Keep X=0 at the first available candle. Earlier empty dates have negative coordinates.
             self._by_offset = {(p.local_date - points[0].local_date).days: p for p in points}
         self._render(repaint=changed)
+        if not self._data:
+            self._fitted_x = self._fitted_y = None
+        elif viewport is not None and old_bounds is not None:
+            self._restore_view(viewport, old_bounds)
+        else:
+            self.fit_view()
+
+    def _fit_ranges(self) -> tuple[tuple[float, float], tuple[float, float]]:
+        assert self._bounds is not None
+        first, last = self._bounds
+        origin = self._data[0].local_date
+        padding = 0.8 + ((last - first).days + 1.6) * 0.02
+        low = min(point.low_kg for point in self._data)
+        high = max(point.high_kg for point in self._data)
+        margin = max(high - low, 0.2) * 0.12
+        return (
+            ((first - origin).days - padding, (last - origin).days + padding),
+            (max(0.0, low - margin), high + margin),
+        )
+
+    def fit_view(self) -> None:
+        """Fit the applied calendar window and all kg values without changing selection."""
+        if self._plot is None or not self._data:
+            return
+        self._clear_cursor()
+        x, y = self._fit_ranges()
+        self._plot.getViewBox().setRange(xRange=x, yRange=y, padding=0)
+        fitted_x, fitted_y = self._plot.viewRange()
+        self._fitted_x, self._fitted_y = tuple(fitted_x), tuple(fitted_y)
+
+    def _restore_view(
+        self, viewport: tuple[tuple[float, float], tuple[float, float]], old_bounds: tuple[date, date],
+    ) -> None:
+        assert self._bounds is not None
+        x, y = viewport
+        full_x, full_y = self._fit_ranges()
+        if self._fitted_x is not None:
+            x = full_x
+        elif self._bounds[0] > old_bounds[0] or self._bounds[1] < old_bounds[1]:
+            # Only constrain a side that lost dates. Appending a day must not
+            # erase the fractional margins of a manually positioned view.
+            width = x[1] - x[0]
+            if width >= full_x[1] - full_x[0]:
+                x = full_x
+            elif self._bounds[0] > old_bounds[0] and x[0] < full_x[0]:
+                x = (full_x[0], full_x[0] + width)
+            elif self._bounds[1] < old_bounds[1] and x[1] > full_x[1]:
+                x = (full_x[1] - width, full_x[1])
+        if self._fitted_y is not None and any(p.low_kg < y[0] or p.high_kg > y[1] for p in self._data):
+            y = full_y
+        current_x, current_y = self._plot.viewRange()
+        if tuple(current_x) != x or tuple(current_y) != y:
+            self._plot.getViewBox().setRange(xRange=x, yRange=y, padding=0)
+        actual_x, actual_y = self._plot.viewRange()
+        if self._fitted_x is not None:
+            self._fitted_x = tuple(actual_x)
+        if self._fitted_y is not None:
+            self._fitted_y = tuple(actual_y)
+
+    @property
+    def selected_date(self) -> date | None:
+        return self._selected_date
+
+    def _select(self, day: date | None) -> None:
+        self._selected_date = None
+        if self._selection_line is not None:
+            self._selection_line.hide()
+        if day is not None and self._data:
+            offset = (day - self._data[0].local_date).days
+            if offset in self._by_offset:
+                self._selected_date = day
+                if self._selection_line is not None:
+                    self._selection_line.setPos(offset)
+                    self._selection_line.show()
+        self._update_accessibility()
 
     def _clear_cursor(self) -> None:
         if self._v_line is not None:
@@ -262,12 +365,11 @@ class CandlestickChart(QWidget):
     def focus_date(self, day: date) -> bool:
         """Locate an exact cached date without opening a timeline or choosing a neighbor."""
         self._clear_cursor()
-        if not self._data:
+        self._select(day)
+        if self._selected_date is None:
             return False
         x = (day - self._data[0].local_date).days
-        point = self._by_offset.get(x)
-        if point is None:
-            return False
+        point = self._by_offset[x]
         if self._plot is not None:
             (left, right), (bottom, top) = self._plot.viewRange()
             if x < left or x > right:
@@ -277,8 +379,6 @@ class CandlestickChart(QWidget):
                 mid = (point.low_kg + point.high_kg) / 2
                 half = max(0.1, (top - bottom) / 2, (point.high_kg - point.low_kg) * 0.6)
                 self._plot.setYRange(max(0.0, mid - half), mid + half, padding=0)
-            self._v_line.setPos(x)
-            self._v_line.show()
         return True
 
     def set_display_unit(self, unit: str) -> None:
@@ -295,13 +395,15 @@ class CandlestickChart(QWidget):
         if not self._data:
             self.setAccessibleDescription("暂无体重日线数据")
             return
-        self.setAccessibleDescription(
-            f"共 {len(self._data)} 天，最新 " + self._tooltip(self._data[-1])
-        )
+        summary = f"共 {len(self._data)} 天，最新 " + self._tooltip(self._data[-1])
+        if self._selected_date is not None:
+            offset = (self._selected_date - self._data[0].local_date).days
+            summary += "\n已选 " + self._tooltip(self._by_offset[offset])
+        self.setAccessibleDescription(summary)
 
     def _render(self, *, repaint: bool) -> None:
         self._clear_cursor()
-        self._update_accessibility()
+        self._select(self._selected_date)
         if pg is None or self._plot is None or self._candles is None or self._axis is None:
             return
         if repaint:
@@ -313,17 +415,7 @@ class CandlestickChart(QWidget):
 
         first, last = self._bounds
         origin = self._data[0].local_date
-        first_x, last_x = (first - origin).days, (last - origin).days
-        self._axis.set_span(first, last, first_x)
-        self._plot.setXRange(first_x - 0.8, last_x + 0.8, padding=0.02)
-        lows = [item.low_kg for item in self._data]
-        highs = [item.high_kg for item in self._data]
-        span = max(max(highs) - min(lows), 0.2)
-        self._plot.setYRange(
-            max(0.0, min(lows) - span * 0.12),
-            max(highs) + span * 0.12,
-            padding=0.0,
-        )
+        self._axis.set_span(first, last, (first - origin).days)
         self._stack.setCurrentWidget(self._plot)
 
     def _mouse_clicked(self, event) -> None:
@@ -336,6 +428,7 @@ class CandlestickChart(QWidget):
         candle = self._by_offset.get(round(x))
         if candle is not None:
             event.accept()
+            self._select(candle.local_date)
             self.date_selected.emit(candle.local_date)
 
     def _mouse_moved(self, event: tuple[object, ...]) -> None:

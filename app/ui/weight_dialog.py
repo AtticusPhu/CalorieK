@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from math import ceil, floor
 
-from PySide6.QtCore import QDateTime
+from PySide6.QtCore import QDateTime, QSignalBlocker
 from PySide6.QtWidgets import (
     QComboBox,
     QDateTimeEdit,
@@ -22,8 +22,9 @@ from PySide6.QtWidgets import (
 
 from .context import (
     DailyRecordDTO, PostCommitRecalculationError, UIContext, WeightDraft, WeightEditDraft,
-    WeightRecalculationError,
+    WEIGHT_ENTRY_RANGE_KG, WeightRecalculationError,
 )
+from .numeric_input import PreciseDoubleSpinBox
 
 
 class WeightDialog(QDialog):
@@ -56,11 +57,10 @@ class WeightDialog(QDialog):
         self.at_edit.setAccessibleName("实际称重时间")
         form.addRow("称重时间 *", self.at_edit)
 
-        self.weight_spin = QDoubleSpinBox()
-        self.weight_spin.setRange(20.0, 500.0)
+        self.weight_spin = QDoubleSpinBox() if record is not None else PreciseDoubleSpinBox()
+        self.weight_spin.setRange(*WEIGHT_ENTRY_RANGE_KG)
         self.weight_spin.setDecimals(2)
         self.weight_spin.setSingleStep(0.05)
-        self.weight_spin.setValue(70.0)
         self.weight_spin.setSuffix(" kg")
         self.weight_spin.setAccessibleName("实际体重")
         form.addRow("体重 *", self.weight_spin)
@@ -103,6 +103,17 @@ class WeightDialog(QDialog):
                 "AUTO 按中午 12:00 判断 OPEN 或 CLOSE。"
             )
             self._remember_edit_values()
+        else:
+            self.default_hint = QLabel()
+            self.default_hint.setObjectName("muted")
+            self.default_hint.setWordWrap(True)
+            form.addRow(self.default_hint)
+            self._manual_weight = False
+            self.at_edit.setKeyboardTracking(False)
+            self.at_edit.dateTimeChanged.connect(self._prefill_weight)
+            self.weight_spin.valueChanged.connect(self._mark_manual_weight)
+            self.weight_spin.lineEdit().textEdited.connect(self._mark_manual_weight)
+            self._prefill_weight()
 
         self.buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel
@@ -124,6 +135,25 @@ class WeightDialog(QDialog):
         layout.addWidget(self.buttons)
         self.weight_spin.setFocus()
         self.weight_spin.selectAll()
+
+    def _mark_manual_weight(self) -> None:
+        self._manual_weight = True
+        self.default_hint.setText("已手动输入，更改称重时间将保留此值。")
+
+    def _prefill_weight(self) -> None:
+        if self._manual_weight:
+            return
+        weight = None
+        try:
+            weight = self._context.latest_actual_weight(self.at_edit.dateTime().toPython())
+            available = weight is not None and self.weight_spin.minimum() <= weight <= self.weight_spin.maximum()
+            hint = "已填入截至所选时间的最近实际称重，请核对。" if available else "暂无可用的实际称重。"
+        except Exception:
+            available = False
+            hint = "暂时无法读取最近实际称重。"
+        with QSignalBlocker(self.weight_spin):
+            self.weight_spin.setValue(weight if available else 70.0)
+        self.default_hint.setText(hint if available else hint + " 70 kg 为默认值，请填写实际体重。")
 
     def _remember_edit_values(self) -> None:
         self._original_ui_time = self.at_edit.dateTime()

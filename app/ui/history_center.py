@@ -13,6 +13,7 @@ from app.nutrition import NUTRIENT_NAMES
 from .context import DailyRecordDTO, HistoryFilter, HistoryPage, RecordKey, UIContext
 from .daily_timeline import change_active_from_view, record_editor
 from .date_field import DateField
+from .meal_copy import MealCopyDialog
 from .nutrition import NUTRIENT_CAPTIONS
 
 
@@ -110,6 +111,9 @@ class HistoryCenterPage(QWidget):
         self.locate.clicked.connect(self._locate)
         actions.addWidget(self.locate)
         actions.addStretch()
+        self.copy_button = QPushButton("复制饮食…")
+        self.copy_button.clicked.connect(self._copy_intake)
+        actions.addWidget(self.copy_button)
         self.edit = QPushButton("编辑")
         self.toggle = QPushButton("删除")
         self.edit.clicked.connect(self._edit)
@@ -149,6 +153,7 @@ class HistoryCenterPage(QWidget):
         with QSignalBlocker(self.table):
             self.table.setRowCount(0)
         self.details.clear()
+        self.copy_button.setEnabled(False)
         self.edit.setEnabled(False)
         self.toggle.setEnabled(False)
         self.toggle.setText("删除")
@@ -251,6 +256,7 @@ class HistoryCenterPage(QWidget):
 
     def _selection_changed(self) -> None:
         record = self._selected()
+        self.copy_button.setEnabled(record is not None and record.kind == "intake" and record.active)
         self.edit.setEnabled(record is not None and record.active)
         self.toggle.setEnabled(record is not None)
         self.toggle.setText("恢复" if record is not None and not record.active else "删除")
@@ -299,6 +305,17 @@ class HistoryCenterPage(QWidget):
     def _committed(self, pending: bool) -> None:
         self.refresh()
         self.data_changed.emit(pending)
+
+    def _copy_intake(self) -> None:
+        record = self._selected()
+        if record is None or record.kind != "intake" or not record.active:
+            return
+        dialog = MealCopyDialog(self._context, self, record=record)
+        try:
+            if dialog.exec() == QDialog.DialogCode.Accepted:
+                self._committed(dialog.recalculation_pending)
+        finally:
+            dialog.deleteLater()
 
     def _edit(self) -> None:
         record = self._selected()

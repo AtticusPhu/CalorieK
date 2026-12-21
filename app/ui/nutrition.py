@@ -113,11 +113,12 @@ class DailyNutritionCard(QFrame):
         self._follow_today = self.selected_date() == date.today()
         self.refresh()
 
-    def refresh(self, snapshot: DailyNutrition | None = None) -> None:
+    def refresh(self, snapshot: DailyNutrition | None = None, *, today: date | None = None) -> None:
         if self._follow_today:
             previous = self.date_edit.blockSignals(True)
             try:
-                self.date_edit.setDate(QDate.currentDate())
+                day = today or date.today()
+                self.date_edit.setDate(QDate(day.year, day.month, day.day))
             finally:
                 self.date_edit.blockSignals(previous)
         selected = self.selected_date()

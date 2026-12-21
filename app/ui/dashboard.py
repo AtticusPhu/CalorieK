@@ -26,6 +26,7 @@ from .candle_range import CandleRangeBar
 from .context import CandleDTO, DashboardDTO, UIContext
 from .exercise_dialog import ExerciseDialog
 from .food_dialog import FoodDialog
+from .meal_copy import MealCopyDialog
 from .nutrition import DailyNutritionCard
 from .weight_dialog import WeightDialog
 
@@ -62,7 +63,7 @@ class _MetricCard(QFrame):
 
 
 class DashboardPage(QWidget):
-    """Home surface with three high-frequency entry actions and live summaries."""
+    """Home surface with high-frequency entry actions and live summaries."""
 
     data_changed = Signal()
 
@@ -70,6 +71,7 @@ class DashboardPage(QWidget):
         super().__init__(parent)
         self._context = context
         self._loaded = False
+        self._refreshing = False
         self._display_unit: EnergyUnit = "kj"
         self._last_dashboard: DashboardDTO | None = None
         self.setObjectName("appRoot")
@@ -101,7 +103,7 @@ class DashboardPage(QWidget):
         metrics = QGridLayout()
         metrics.setHorizontalSpacing(12)
         metrics.setVerticalSpacing(12)
-        cards = (
+        self._cards = (
             self.actual_card,
             self.predicted_card,
             self.change_card,
@@ -109,7 +111,7 @@ class DashboardPage(QWidget):
             self.burn_card,
             self.balance_card,
         )
-        for index, card in enumerate(cards):
+        for index, card in enumerate(self._cards):
             metrics.addWidget(card, index // 3, index % 3)
 
         candle_title = QLabel("体重日 K 线")
@@ -119,15 +121,26 @@ class DashboardPage(QWidget):
         self.candle_helper.setWordWrap(True)
         self.candlestick_chart = CandlestickChart()
         self.candlestick_chart.date_selected.connect(self.open_daily_timeline)
+        self.fit_candles = QPushButton("适应范围")
+        self.fit_candles.setAccessibleName("重置日 K 线缩放，适应所选日期和体重范围")
+        self.fit_candles.setToolTip("显示所选范围全部日线；缩放或拖动后，刷新将保留视野。")
+        self.fit_candles.setEnabled(False)
+        self.fit_candles.clicked.connect(self.candlestick_chart.fit_view)
+        candle_header = QHBoxLayout()
+        candle_header.addWidget(candle_title)
+        candle_header.addStretch()
+        candle_header.addWidget(self.fit_candles)
         self.candle_range = CandleRangeBar()
-        self.candle_range.requested.connect(self._refresh_chart)
+        # A preset, jump or Apply is explicit navigation. Ordinary refreshes
+        # and midnight's rolling window retain the user's calendar viewport.
+        self.candle_range.requested.connect(lambda day: self._refresh_chart(day, fit=True))
 
         candle_card = QFrame()
         candle_card.setObjectName("card")
         candle_layout = QVBoxLayout(candle_card)
         candle_layout.setContentsMargins(16, 16, 16, 16)
         candle_layout.setSpacing(8)
-        candle_layout.addWidget(candle_title)
+        candle_layout.addLayout(candle_header)
         candle_layout.addWidget(self.candle_range)
         candle_layout.addWidget(self.candle_helper)
         candle_layout.addWidget(self.candlestick_chart, 1)
@@ -165,11 +178,13 @@ class DashboardPage(QWidget):
         scroll.setWidget(scroll_body)
 
         self.food_button = QPushButton("记录饮食")
+        self.copy_button = QPushButton("复制饮食…")
         self.exercise_button = QPushButton("记录运动")
         self.weight_button = QPushButton("记录体重")
         self.food_button.setProperty("primary", True)
         for button, description in (
             (self.food_button, "打开饮食录入窗口"),
+            (self.copy_button, "从昨天或指定日期选择饮食并预览副本"),
             (self.exercise_button, "打开运动录入窗口"),
             (self.weight_button, "打开实际体重录入窗口"),
         ):
@@ -177,12 +192,14 @@ class DashboardPage(QWidget):
             button.setAccessibleDescription(description)
 
         self.food_button.clicked.connect(self.open_food_dialog)
+        self.copy_button.clicked.connect(self.open_meal_copy)
         self.exercise_button.clicked.connect(self.open_exercise_dialog)
         self.weight_button.clicked.connect(self.open_weight_dialog)
 
         actions = QHBoxLayout()
         actions.setSpacing(12)
         actions.addWidget(self.food_button, 1)
+        actions.addWidget(self.copy_button, 1)
         actions.addWidget(self.exercise_button, 1)
         actions.addWidget(self.weight_button, 1)
 
@@ -204,33 +221,50 @@ class DashboardPage(QWidget):
         dialog.data_changed.connect(self.refresh_after_record_change)
         dialog.exec()
 
-    def refresh(self) -> None:
+    def refresh_if_new_day(self) -> None:
+        # Successful user actions, navigation or a simultaneous timer may have
+        # already refreshed this date. Never resubmit a record on wake.
+        if self._last_dashboard is None or self._last_dashboard.as_of.date() != date.today():
+            self.refresh(automatic=True)
+
+    def refresh(self, *, automatic: bool = False) -> None:
         """Refresh today's summary; only the default chart can reuse its 90-day snapshot."""
 
+        if self._refreshing:
+            return
+        self._refreshing = True
         self.as_of_label.setText("正在刷新…")
         default_chart = self.candle_range.uses_dashboard_snapshot
         try:
             dashboard = (self._context.get_dashboard() if default_chart
                          else self._context.get_dashboard(include_default_chart=False))
             settings = self._context.get_settings()
-            display_unit = self._context.get_energy_display_unit()
+            self._apply_display_unit(self._context.get_energy_display_unit())
+            self._render(dashboard)
+            today = dashboard.as_of.date()
+            self.nutrition_card.refresh(dashboard.nutrition, today=today)
+            self.candle_range.follow_on_refresh(today)
+            self._refresh_chart(snapshot=dashboard.candles if default_chart else None)
+            self.candlestick_chart.set_color_mode(settings.candle_color_mode)
+            self.treemap.set_color_mode(settings.treemap_color_mode)
+            self._loaded = True
         except Exception as exc:
+            today = date.today()
+            if automatic or (self._last_dashboard is not None and self._last_dashboard.as_of.date() != today):
+                # Do not present yesterday's totals as today's if the rollover failed.
+                self._last_dashboard = None
+                for card in self._cards:
+                    card.set_metric("—")
+                self.treemap.set_data(())
+                self.nutrition_card.refresh(today=today)
             self.as_of_label.setText("数据读取失败，可点击刷新重试")
             self.setAccessibleDescription(f"首页数据读取失败：{exc}")
-            self.candle_range.follow_on_refresh(date.today())
+            self.candle_range.follow_on_refresh(today)
             self._refresh_chart()
-            if self.isVisible():
+            if not automatic and self.isVisible():
                 QMessageBox.warning(self, "首页未刷新", f"无法读取首页数据。\n\n{exc}")
-            return
-
-        self._apply_display_unit(display_unit)
-        self._render(dashboard)
-        self.nutrition_card.refresh(dashboard.nutrition)
-        self.candle_range.follow_on_refresh(dashboard.as_of.date())
-        self._refresh_chart(snapshot=dashboard.candles if default_chart else None)
-        self.candlestick_chart.set_color_mode(settings.candle_color_mode)
-        self.treemap.set_color_mode(settings.treemap_color_mode)
-        self._loaded = True
+        finally:
+            self._refreshing = False
 
     def refresh_display_unit(self) -> None:
         """Apply display preferences to the cached snapshot without model work."""
@@ -317,7 +351,9 @@ class DashboardPage(QWidget):
             f"余额 {format_energy(dashboard.balance_kj, self._display_unit, signed=True)}"
         )
 
-    def _refresh_chart(self, focus: date | None = None, *, snapshot: tuple[CandleDTO, ...] | None = None) -> None:
+    def _refresh_chart(
+        self, focus: date | None = None, *, snapshot: tuple[CandleDTO, ...] | None = None, fit: bool = False,
+    ) -> None:
         window = self.candle_range.window
         today = date.today()
         last_day = min(window.end_day, today)
@@ -330,9 +366,11 @@ class DashboardPage(QWidget):
                 actual_weight_count=row.actual_weight_count, open_source=row.open_source, close_source=row.close_source,
             ) for row in rows)
             bounds = (window.start_day, last_day) if window.start_day <= last_day else None
-            self.candlestick_chart.set_data(points, bounds=bounds)
+            self.candlestick_chart.set_data(points, bounds=bounds, fit=fit)
+            self.fit_candles.setEnabled(bool(points))
         except Exception as exc:
             self.candlestick_chart.set_data(())
+            self.fit_candles.setEnabled(False)
             self.candle_range.describe(f"日线读取失败：{exc}。可重新选择范围重试。")
             return
         message = f"有效日线 {len(points)} / {window.days} 天"
@@ -363,12 +401,19 @@ class DashboardPage(QWidget):
             self.refresh()
         self.data_changed.emit()
 
-    def _run_entry_dialog(self, dialog: FoodDialog | ExerciseDialog | WeightDialog) -> None:
+    def _run_entry_dialog(self, dialog: FoodDialog | MealCopyDialog | ExerciseDialog | WeightDialog) -> None:
         if dialog.exec() == QDialog.DialogCode.Accepted:
             self.refresh_after_record_change(dialog.recalculation_pending)
 
     def open_food_dialog(self) -> None:
         self._run_entry_dialog(FoodDialog(self._context, self))
+
+    def open_meal_copy(self) -> None:
+        dialog = MealCopyDialog(self._context, self)
+        try:
+            self._run_entry_dialog(dialog)
+        finally:
+            dialog.deleteLater()
 
     def open_exercise_dialog(self) -> None:
         self._run_entry_dialog(ExerciseDialog(self._context, self))
